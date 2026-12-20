@@ -1,0 +1,230 @@
+"""Configuration loading: YAML file + environment variable overrides."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_USER_AGENT = "Argus/0.1 (authorized security testing)"
+
+DEFAULT_MODELS = {
+    "openai": "gpt-4o-mini",
+    "anthropic": "claude-sonnet-4-5",
+    "ollama": "qwen2.5:7b",
+}
+DEFAULT_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "ollama": "http://localhost:11434/v1",
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class LLMSettings:
+    provider: str = ""  # "" / auto = infer; none | openai | anthropic | ollama
+    model: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    temperature: float = 0.2
+    max_tokens: int = 2048
+    timeout: float = 120.0
+
+
+@dataclass
+class AgentSettings:
+    max_steps: int = 25
+    max_tool_calls: int = 60
+    result_max_chars: int = 6000
+
+
+@dataclass
+class HttpSettings:
+    timeout: float = 10.0
+    user_agent: str = DEFAULT_USER_AGENT
+    verify_tls: bool = True
+    max_body_bytes: int = 1_000_000
+    max_body_chars: int = 60_000
+    max_redirects: int = 5
+
+
+@dataclass
+class ReconSettings:
+    use_ct: bool = True
+    subdomain_bruteforce: bool = False
+    crawl_max_pages: int = 10
+    crawl_max_depth: int = 2
+    max_hosts: int = 40
+    max_probe_urls: int = 20
+    active_max_urls: int = 10
+
+
+@dataclass
+class Settings:
+    llm: LLMSettings = field(default_factory=LLMSettings)
+    agent: AgentSettings = field(default_factory=AgentSettings)
+    http: HttpSettings = field(default_factory=HttpSettings)
+    recon: ReconSettings = field(default_factory=ReconSettings)
+    data_dir: str = ".argus"
+    config_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        # never persist secrets
+        data["llm"]["api_key"] = "***" if data["llm"]["api_key"] else ""
+        return data
+
+
+def _build_section(cls: type, data: Any, name: str):
+    if data is None:
+        return cls()
+    if not isinstance(data, dict):
+        raise ConfigError(f"config section '{name}' must be a mapping")
+    known = {f.name for f in fields(cls)}
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"unknown keys in config section '{name}': {', '.join(sorted(unknown))}")
+    try:
+        return cls(**data)
+    except TypeError as exc:
+        raise ConfigError(f"invalid config section '{name}': {exc}") from exc
+
+
+def load_settings(
+    path: str | Path | None = None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    no_llm: bool = False,
+    data_dir: str | None = None,
+) -> Settings:
+    """Load settings from YAML (``argus.yaml`` by default if present) + env vars."""
+    config_path: Path | None = None
+    if path is not None:
+        config_path = Path(path)
+        if not config_path.exists():
+            raise ConfigError(f"config file not found: {config_path}")
+    elif Path("argus.yaml").exists():
+        config_path = Path("argus.yaml")
+
+    data: dict[str, Any] = {}
+    if config_path is not None:
+        try:
+            loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"could not parse config file {config_path}: {exc}") from exc
+        if loaded is None:
+            loaded = {}
+        if not isinstance(loaded, dict):
+            raise ConfigError("config file must contain a YAML mapping")
+        data = loaded
+
+    known_sections = {f.name for f in fields(Settings)} - {"config_path"}
+    unknown = set(data) - known_sections
+    if unknown:
+        raise ConfigError(f"unknown config sections: {', '.join(sorted(unknown))}")
+
+    llm = _build_section(LLMSettings, data.get("llm"), "llm")
+    agent = _build_section(AgentSettings, data.get("agent"), "agent")
+    http = _build_section(HttpSettings, data.get("http"), "http")
+    recon = _build_section(ReconSettings, data.get("recon"), "recon")
+    data_dir_value = str(data.get("data_dir") or ".argus")
+
+    settings = Settings(
+        llm=llm,
+        agent=agent,
+        http=http,
+        recon=recon,
+        data_dir=data_dir_value,
+        config_path=str(config_path) if config_path else "",
+    )
+
+    # --- environment overrides ------------------------------------------------
+    env_provider = os.environ.get("ARGUS_LLM_PROVIDER", "").strip().lower()
+    if env_provider:
+        settings.llm.provider = env_provider
+    if os.environ.get("ARGUS_LLM_MODEL"):
+        settings.llm.model = os.environ["ARGUS_LLM_MODEL"]
+    if os.environ.get("ARGUS_LLM_BASE_URL"):
+        settings.llm.base_url = os.environ["ARGUS_LLM_BASE_URL"]
+    if os.environ.get("ARGUS_LLM_API_KEY"):
+        settings.llm.api_key = os.environ["ARGUS_LLM_API_KEY"]
+    if os.environ.get("ARGUS_DATA_DIR"):
+        settings.data_dir = os.environ["ARGUS_DATA_DIR"]
+
+    if provider:
+        settings.llm.provider = provider.strip().lower()
+    if model:
+        settings.llm.model = model
+    if base_url:
+        settings.llm.base_url = base_url
+    if api_key:
+        settings.llm.api_key = api_key
+    if data_dir:
+        settings.data_dir = data_dir
+    if no_llm:
+        settings.llm.provider = "none"
+
+    # Provider inference when nothing was explicitly configured (default is "").
+    prov = settings.llm.provider.strip().lower()
+    if prov in ("", "auto"):
+        if os.environ.get("OPENAI_API_KEY"):
+            prov = "openai"
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            prov = "anthropic"
+        else:
+            prov = "none"
+    if prov not in ("none", "openai", "anthropic", "ollama"):
+        raise ConfigError(
+            f"unsupported llm.provider {prov!r} (expected none, openai, anthropic or ollama)"
+        )
+    settings.llm.provider = prov
+
+    if prov != "none":
+        if not settings.llm.model:
+            settings.llm.model = DEFAULT_MODELS[prov]
+        if not settings.llm.base_url:
+            env_base = {
+                "openai": os.environ.get("OPENAI_BASE_URL", ""),
+                "ollama": os.environ.get("OLLAMA_HOST", ""),
+            }.get(prov, "")
+            if env_base and prov == "ollama" and not env_base.startswith("http"):
+                env_base = f"http://{env_base}"
+            if env_base and prov == "ollama" and not env_base.rstrip("/").endswith("/v1"):
+                env_base = env_base.rstrip("/") + "/v1"
+            settings.llm.base_url = env_base or DEFAULT_BASE_URLS[prov]
+        if not settings.llm.api_key:
+            if prov == "openai":
+                settings.llm.api_key = os.environ.get("OPENAI_API_KEY", "")
+            elif prov == "anthropic":
+                settings.llm.api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+            elif prov == "ollama":
+                settings.llm.api_key = "ollama"
+        if prov in ("openai", "anthropic") and not settings.llm.api_key:
+            raise ConfigError(
+                f"llm.provider is {prov!r} but no API key was found; set ARGUS_LLM_API_KEY "
+                f"or {'OPENAI_API_KEY' if prov == 'openai' else 'ANTHROPIC_API_KEY'}, "
+                "or run with --no-llm"
+            )
+
+    if settings.agent.max_steps < 1:
+        raise ConfigError("agent.max_steps must be >= 1")
+    if settings.agent.max_tool_calls < 1:
+        raise ConfigError("agent.max_tool_calls must be >= 1")
+    if settings.http.timeout <= 0:
+        raise ConfigError("http.timeout must be > 0")
+
+    return settings
+
+
+def llm_configured(settings: Settings) -> bool:
+    return settings.llm.provider not in ("", "none")
