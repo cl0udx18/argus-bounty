@@ -14,6 +14,7 @@ from typing import Callable, Iterator
 from urllib.parse import urlsplit
 
 from .models import ScopeDecision, ScopePolicy
+from .redaction import redact_text
 from .scope import entry_covers_host
 from .storage import Store
 
@@ -182,12 +183,41 @@ class GuardContext:
         self.calls: Counter[str] = Counter()
         self.denials: Counter[str] = Counter()
         self._counter_lock = threading.Lock()
+        # URLs that the guard authorized during this run. Tools that shell out
+        # to external scanners (nuclei_scan) may only target these URLs.
+        self.authorized_urls: list[str] = []
+        self._authorized_seen: set[str] = set()
+        self._url_lock = threading.Lock()
+
+    def _remember_url(self, url: str) -> None:
+        if not isinstance(url, str) or not url:
+            return
+        with self._url_lock:
+            if url not in self._authorized_seen:
+                self._authorized_seen.add(url)
+                self.authorized_urls.append(url)
+
+    def has_authorized_url(self, url: str) -> bool:
+        with self._url_lock:
+            if url in self._authorized_seen:
+                return True
+            # Also compare with normalized trailing-slash variants so
+            # http://host and http://host/ are treated as the same target.
+            for existing in self._authorized_seen:
+                if existing.rstrip("/") == url.rstrip("/"):
+                    return True
+            return False
 
     # -- event helpers ---------------------------------------------------------
     def _event(self, tool: str, target: str, decision: str, detail: str, kind: str = "auth") -> None:
         if self.store is not None and self.run_id:
             self.store.add_event(
-                self.run_id, kind=kind, tool=tool, target=target, decision=decision, detail=detail
+                self.run_id,
+                kind=kind,
+                tool=tool,
+                target=redact_text(target),
+                decision=decision,
+                detail=redact_text(detail),
             )
 
     def _bump(self, counter: Counter[str], key: str) -> None:
@@ -394,6 +424,7 @@ class GuardContext:
                     return deny(
                         "private_ip", msg, ScopeDecision(allowed=False, kind="private_ip", reason=msg)
                     )
+        self._remember_url(url)
         return ScopeDecision(allowed=True, kind="in_scope", reason=decision.reason, entry=decision.entry)
 
     def authorize_request(
@@ -416,6 +447,7 @@ class GuardContext:
             if decision.kind == "kill_switch":
                 raise KillSwitchError(decision.reason, decision)
             raise PolicyError(decision.reason, decision)
+        self._remember_url(url)
         self._bump(self.calls, tool)
         self._event(
             tool,
@@ -438,4 +470,5 @@ class GuardContext:
             "active_testing": self.active,
             "denials": dict(self.denials),
             "tool_authorizations": dict(self.calls),
+            "authorized_urls": list(self.authorized_urls),
         }

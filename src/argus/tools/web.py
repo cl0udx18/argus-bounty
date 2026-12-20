@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import json
 import re
 import uuid
 from collections import deque
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
+from ..redaction import redact_headers, redact_text
 from ..safety import AuthorizationError, OutOfScopeError
 from .base import ToolContext
 
@@ -740,4 +743,323 @@ def check_exposed_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any
         "exposed": exposed,
         "findings_recorded": findings,
         "spa_fallback_detected": baseline_hash is not None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic open-redirect and basic IDOR checks
+# ---------------------------------------------------------------------------
+OPEN_REDIRECT_PARAMS = ("redirect", "url", "next", "return", "continue", "dest")
+OPEN_REDIRECT_PROBE = "https://argus-open-redirect-probe.invalid/redirected"
+
+
+def _url_with_param(url: str, name: str, value: str) -> str:
+    parts = urlsplit(url)
+    pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != name]
+    pairs.append((name, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(pairs), ""))
+
+
+def _is_open_redirect_location(target_url: str, location: str, probe: str = OPEN_REDIRECT_PROBE) -> bool:
+    if not location:
+        return False
+    probe_host = (urlsplit(probe).hostname or "").lower()
+    try:
+        resolved = urljoin(target_url, location.strip())
+        location_parts = urlsplit(resolved)
+        target_host = (urlsplit(target_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if location_parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (location_parts.hostname or "").lower()
+    if not host or host == target_host:
+        return False
+    decoded_location = unquote(location)
+    return bool(
+        host == probe_host
+        or probe_host in host
+        or probe in decoded_location
+        or probe in resolved
+    )
+
+
+def check_open_redirect(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Probe common redirect parameter names for unvalidated Location reflection."""
+    url = normalize_url(args["url"])
+    raw_params = args.get("parameters")
+    if isinstance(raw_params, list) and raw_params:
+        parameters = [str(p).strip() for p in raw_params if str(p).strip()]
+    else:
+        parameters = list(OPEN_REDIRECT_PARAMS)
+    probe = str(args.get("value") or OPEN_REDIRECT_PROBE)
+    tests: list[dict[str, Any]] = []
+    findings: list[int] = []
+    vulnerable_params: list[str] = []
+
+    for name in parameters:
+        candidate = _url_with_param(url, name, probe)
+        res = ctx.http.get(
+            candidate,
+            tool="check_open_redirect",
+            category="http_probe",
+            active=False,
+        )
+        location = res.header("location", "") or (res.blocked_redirect or "")
+        external = _is_open_redirect_location(candidate, location, probe)
+        entry: dict[str, Any] = {
+            "parameter": name,
+            "request_url": candidate,
+            "status": res.status,
+            "location": location,
+            "redirects_external": external,
+        }
+        if res.blocked_redirect:
+            entry["blocked_redirect"] = res.blocked_redirect
+            entry["block_reason"] = res.block_reason
+        if res.error:
+            entry["error"] = res.error
+        tests.append(entry)
+        if not external:
+            continue
+        vulnerable_params.append(name)
+        evidence = (
+            f"GET {candidate} returned HTTP {res.status} with Location: {location!r}. "
+            f"The unvalidated '{name}' parameter redirects to an external host; "
+            "the out-of-scope redirect was not followed."
+        )
+        fid = _record_finding(
+            ctx,
+            title=f"Open redirect via '{name}' parameter",
+            category="open_redirect",
+            severity="medium",
+            confidence="high",
+            target=url,
+            evidence=redact_text(evidence),
+            source_tool="check_open_redirect",
+        )
+        if fid is not None:
+            findings.append(fid)
+            entry["finding_id"] = fid
+
+    return {
+        "url": url,
+        "tested": [t["parameter"] for t in tests],
+        "tests": tests,
+        "vulnerable": bool(vulnerable_params),
+        "vulnerable_params": vulnerable_params,
+        "findings": [t for t in tests if t.get("redirects_external")],
+        "findings_recorded": findings,
+        "redirects_followed": False,
+    }
+
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_NUMERIC_SEGMENT_RE = re.compile(r"(?:^|/)\d+(?:/|$)")
+
+
+def _has_object_reference(url: str) -> bool:
+    parts = urlsplit(url)
+    if _NUMERIC_SEGMENT_RE.search(parts.path or "") or _UUID_RE.search(parts.path or ""):
+        return True
+    for _key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if value.isdigit() or _UUID_RE.fullmatch(value):
+            return True
+    return bool(_NUMERIC_SEGMENT_RE.search(parts.query or "") or _UUID_RE.search(parts.query or ""))
+
+
+def _json_shape(value: Any, depth: int = 0) -> Any:
+    if depth >= 6:
+        return type(value).__name__
+    if isinstance(value, dict):
+        return {str(k): _json_shape(v, depth + 1) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, list):
+        if not value:
+            return ["list"]
+        return ["list", _json_shape(value[0], depth + 1)]
+    if value is None:
+        return "null"
+    return type(value).__name__
+
+
+def _json_key_similarity(a: Any, b: Any) -> bool:
+    if isinstance(a, dict) and isinstance(b, dict):
+        keys_a, keys_b = set(a), set(b)
+        if not keys_a or not keys_b:
+            return False
+        overlap = len(keys_a & keys_b) / max(1, len(keys_a | keys_b))
+        if overlap < 0.75:
+            return False
+        for key in keys_a & keys_b:
+            if isinstance(a[key], dict) and isinstance(b[key], dict):
+                if not _json_key_similarity(a[key], b[key]):
+                    return False
+        return True
+    if isinstance(a, list) and isinstance(b, list):
+        if not a or not b:
+            return True
+        return _json_key_similarity(a[0], b[0])
+    if isinstance(a, dict) or isinstance(b, dict) or isinstance(a, list) or isinstance(b, list):
+        return type(a) is type(b)
+    return type(a) is type(b)
+
+
+def _bodies_similar(text_a: str, text_b: str) -> bool:
+    if not text_a.strip() or not text_b.strip():
+        return False
+    try:
+        json_a = json.loads(text_a)
+        json_b = json.loads(text_b)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed_both = False
+    else:
+        parsed_both = True
+        return _json_key_similarity(json_a, json_b)
+    # If only one side looks like JSON, treat them as different shapes.
+    if not parsed_both:
+        for text in (text_a, text_b):
+            try:
+                json.loads(text)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            return False
+
+    norm_a = re.sub(r"\s+", " ", text_a).strip()
+    norm_b = re.sub(r"\s+", " ", text_b).strip()
+    if norm_a == norm_b:
+        return True
+    len_a, len_b = len(norm_a), len(norm_b)
+    if min(len_a, len_b) / max(1, max(len_a, len_b)) < 0.4:
+        return False
+    tokens_a = set(re.findall(r"[A-Za-z0-9_.@:-]+", norm_a.lower()))
+    tokens_b = set(re.findall(r"[A-Za-z0-9_.@:-]+", norm_b.lower()))
+    if tokens_a and tokens_b:
+        jaccard = len(tokens_a & tokens_b) / max(1, len(tokens_a | tokens_b))
+        if jaccard >= 0.6:
+            return True
+    return difflib.SequenceMatcher(None, norm_a[:4000], norm_b[:4000]).ratio() >= 0.65
+
+
+def _redacted_response(res: Any, profile_name: str) -> dict[str, Any]:
+    body = redact_text(res.text[:600])
+    headers = redact_headers(res.headers)
+    return {
+        "profile": profile_name,
+        "request_url": redact_text(res.url),
+        "status": res.status,
+        "headers": headers,
+        "body_length": len(res.content),
+        "body_snippet": body,
+    }
+
+
+def check_idor_basic(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Replay a URL under two auth profiles and flag cross-profile reads."""
+    url = normalize_url(args["url"])
+    available = list(ctx.policy.auth_profiles)
+    if len(available) < 2:
+        return {
+            "url": url,
+            "skipped": True,
+            "reason": "requires at least two auth profiles in scope.yaml",
+            "profiles": available,
+            "vulnerable": False,
+            "findings_recorded": [],
+        }
+
+    profile_a = str(args.get("profile_a") or available[0])
+    profile_b = str(args.get("profile_b") or next((p for p in available if p != profile_a), ""))
+    if not profile_b:
+        return {
+            "url": url,
+            "skipped": True,
+            "reason": "requires two distinct auth profiles",
+            "profiles": available,
+            "vulnerable": False,
+            "findings_recorded": [],
+        }
+    if profile_a not in ctx.policy.auth_profiles:
+        raise ValueError(
+            f"unknown auth profile {profile_a!r}; available profiles: {', '.join(available)}"
+        )
+    if profile_b not in ctx.policy.auth_profiles:
+        raise ValueError(
+            f"unknown auth profile {profile_b!r}; available profiles: {', '.join(available)}"
+        )
+    if profile_a == profile_b:
+        return {
+            "url": url,
+            "skipped": True,
+            "reason": "requires two distinct auth profiles",
+            "profiles": available,
+            "vulnerable": False,
+            "findings_recorded": [],
+        }
+
+    url_norm = url
+    res_a = ctx.http.request(
+        "GET",
+        url_norm,
+        tool="check_idor_basic",
+        category="http_probe",
+        active=False,
+        max_redirects=0,
+        auth_profile=profile_a,
+    )
+    res_b = ctx.http.request(
+        "GET",
+        url_norm,
+        tool="check_idor_basic",
+        category="http_probe",
+        active=False,
+        max_redirects=0,
+        auth_profile=profile_b,
+    )
+    similar = _bodies_similar(res_a.text, res_b.text)
+    vulnerable = bool(res_a.status == 200 and res_b.status == 200 and similar)
+    findings: list[int] = []
+    evidence_text = ""
+    if vulnerable:
+        response_a = _redacted_response(res_a, profile_a)
+        response_b = _redacted_response(res_b, profile_b)
+        evidence_text = json.dumps(
+            {
+                "owner_profile": profile_a,
+                "other_profile": profile_b,
+                "request": {"method": "GET", "url": url_norm},
+                "responses": {
+                    "profile_a": response_a,
+                    "profile_b": response_b,
+                },
+                "note": "Both profiles returned HTTP 200 with a similar response body shape; credential headers/cookies are redacted.",
+            },
+            indent=2,
+            default=str,
+        )
+        fid = _record_finding(
+            ctx,
+            title=f"IDOR: profile '{profile_b}' can read resource accessible to '{profile_a}'",
+            category="idor",
+            severity="high",
+            confidence="high",
+            target=url,
+            evidence=redact_text(evidence_text)[:5000],
+            source_tool="check_idor_basic",
+        )
+        if fid is not None:
+            findings.append(fid)
+
+    return {
+        "url": url,
+        "has_object_reference": _has_object_reference(url),
+        "profiles": available,
+        "profile_a": profile_a,
+        "profile_b": profile_b,
+        "status_a": res_a.status,
+        "status_b": res_b.status,
+        "similar_body_shape": similar,
+        "vulnerable": vulnerable,
+        "findings_recorded": findings,
     }

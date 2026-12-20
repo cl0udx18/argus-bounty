@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import actions, recon, web
+from . import actions, recon, scanners, web
 from .base import (
     Tool,
     ToolContext,
@@ -141,6 +141,75 @@ def build_default_registry() -> ToolRegistry:
         ),
         category="content_discovery",
         handler=web.check_exposed_files,
+        active=True,
+    )
+
+    registry.add(
+        "check_open_redirect",
+        description=(
+            "Test an in-scope URL for an open redirect by probing common parameter "
+            "names (redirect, url, next, return, continue, dest) with an external "
+            "marker URL and inspecting the raw Location header. Never follows "
+            "redirects off-scope. Automatically records open_redirect findings."
+        ),
+        parameters=params_schema(
+            {
+                "url": {"type": "string", "description": "URL to test"},
+                "parameters": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional parameter names to test (defaults to the standard six)",
+                },
+                "value": {"type": "string", "description": "Optional marker URL to inject"},
+            },
+            required=["url"],
+        ),
+        category="http_probe",
+        handler=web.check_open_redirect,
+    )
+    registry.add(
+        "check_idor_basic",
+        description=(
+            "Basic cross-profile IDOR check: replay an in-scope URL (with a numeric/"
+            "UUID path segment or query parameter) under two named auth profiles from "
+            "scope.yaml and flag if the second profile gets HTTP 200 with a similar "
+            "body shape. Records an 'idor' finding with both redacted responses. "
+            "Skips silently when fewer than two auth profiles are configured."
+        ),
+        parameters=params_schema(
+            {
+                "url": {"type": "string", "description": "Resource URL to test"},
+                "profile_a": {"type": "string", "description": "Owner profile name (default: first profile)"},
+                "profile_b": {"type": "string", "description": "Other profile name (default: next profile)"},
+            },
+            required=["url"],
+        ),
+        category="http_probe",
+        handler=web.check_idor_basic,
+    )
+    registry.add(
+        "nuclei_scan",
+        description=(
+            "Run the local 'nuclei' scanner with -severity medium,high,critical against "
+            "URLs authorized by the guard in this run (explicit URLs are scope-checked "
+            "first). Uses the run's rate limit and HTTP timeout, parses JSONL output and "
+            "automatically records findings. Requires --active. Fails gracefully if "
+            "nuclei is not installed."
+        ),
+        parameters=params_schema(
+            {
+                "url": {"type": "string", "description": "Optional single URL to scan (must be in scope)"},
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of URLs to scan (out-of-scope entries skipped)",
+                },
+                "severity": {"type": "string", "description": "Nuclei severity filter (default: medium,high,critical)"},
+                "max_urls": {"type": "integer", "description": "Maximum URLs to scan (default 20, max 100)"},
+            },
+        ),
+        category="http_active",
+        handler=scanners.nuclei_scan,
         active=True,
     )
 

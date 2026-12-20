@@ -80,7 +80,10 @@ def test_config_defaults_and_overrides(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for key in [
         "ARGUS_LLM_PROVIDER", "ARGUS_LLM_MODEL", "ARGUS_LLM_BASE_URL", "ARGUS_LLM_API_KEY",
-        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ARGUS_DATA_DIR", "OPENAI_BASE_URL", "OLLAMA_HOST",
+        "ARGUS_LLM_ALLOW_PAID_PROVIDERS", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ARGUS_DATA_DIR",
+        "OPENAI_BASE_URL", "OLLAMA_HOST", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY", "GOOGLE_MODEL", "GEMINI_MODEL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL",
+        "GROQ_MODEL", "GROQ_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL",
     ]:
         monkeypatch.delenv(key, raising=False)
 

@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import Settings
-from ..http import ScopedHttpClient
-from ..models import ScopePolicy
+from ..http import ScopedHttpClient, resolve_auth_profile
+from ..models import AuthProfile, ScopePolicy
+from ..redaction import redact_data, redact_text
 from ..safety import AuthorizationError, GuardContext, KillSwitch
 from ..storage import Store
 
@@ -35,10 +36,29 @@ class ToolContext:
     store: Store | None
     run_id: str
     settings: Settings
+    auth_profile: str = ""
 
     @property
     def active(self) -> bool:
         return self.guard.active
+
+    @property
+    def auth_profile_obj(self) -> AuthProfile | None:
+        return self.policy.get_auth_profile(self.auth_profile) if self.auth_profile else None
+
+    def auth_context(self) -> dict[str, Any]:
+        """Safe, secret-free description of available/active auth profiles."""
+        profiles = {
+            name: profile.public_info() for name, profile in self.policy.auth_profiles.items()
+        }
+        active_name = self.auth_profile or None
+        active_obj = self.auth_profile_obj
+        return {
+            "active": active_name,
+            "active_profile": active_obj.public_info() if active_obj else None,
+            "available": list(self.policy.auth_profiles),
+            "profiles": profiles,
+        }
 
 
 def params_schema(
@@ -188,7 +208,7 @@ class ToolRegistry:
             validated = validate_arguments(tool.parameters, args)
         except ValidationError as exc:
             if ctx.guard.store is not None:
-                ctx.guard.record_event("tool", name, "", "invalid_arguments", str(exc))
+                ctx.guard.record_event("tool", name, "", "invalid_arguments", redact_text(str(exc)))
             return {
                 "ok": False,
                 "denied": False,
@@ -200,7 +220,7 @@ class ToolRegistry:
             result = tool.handler(ctx, validated)
         except AuthorizationError as exc:
             if ctx.guard.store is not None:
-                ctx.guard.record_event("tool", name, target, "denied", str(exc))
+                ctx.guard.record_event("tool", name, target, "denied", redact_text(str(exc)))
             return {
                 "ok": False,
                 "denied": True,
@@ -211,7 +231,7 @@ class ToolRegistry:
             log.debug("tool %s failed:\n%s", name, traceback.format_exc())
             if ctx.guard.store is not None:
                 ctx.guard.record_event(
-                    "tool", name, target, "error", f"{type(exc).__name__}: {exc}"
+                    "tool", name, target, "error", redact_text(f"{type(exc).__name__}: {exc}")
                 )
             return {
                 "ok": False,
@@ -219,9 +239,23 @@ class ToolRegistry:
                 "error_type": type(exc).__name__,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+        if isinstance(result, dict) and result.get("ok") is False:
+            # Handlers such as http_probe / nuclei_scan report recoverable
+            # failures as {"ok": False, "error": ...}; lift that to the
+            # registry envelope so callers consistently see ok=false.
+            error_text = str(result.get("error") or "tool reported failure")
+            if ctx.guard.store is not None:
+                ctx.guard.record_event("tool", name, target, "error", redact_text(error_text))
+            return {
+                "ok": False,
+                "denied": False,
+                "error_type": str(result.get("error_type") or "tool_error"),
+                "error": error_text,
+                "result": result,
+            }
         if ctx.guard.store is not None:
             try:
-                detail = json.dumps(result, default=str)[:300]
+                detail = json.dumps(redact_data(result), default=str)[:300]
             except Exception:  # pragma: no cover
                 detail = ""
             ctx.guard.record_event("tool", name, target, "ok", detail)
@@ -237,9 +271,26 @@ def build_context(
     active: bool | None = None,
     kill_switch: KillSwitch | None = None,
     transport: Any = None,
+    auth_profile: AuthProfile | str | None = None,
 ) -> ToolContext:
     guard = GuardContext(policy, store, run_id, active=active, kill_switch=kill_switch)
-    http = ScopedHttpClient(guard, settings.http, store, run_id, transport=transport)
+    profile = resolve_auth_profile(policy, auth_profile)
+    http = ScopedHttpClient(
+        guard,
+        settings.http,
+        store,
+        run_id,
+        transport=transport,
+        auth_profile=profile,
+    )
+    if profile is not None:
+        guard.record_event(
+            "auth",
+            "build_context",
+            f"profile:{profile.name}",
+            "selected",
+            "using named auth profile",
+        )
     return ToolContext(
         policy=policy,
         guard=guard,
@@ -247,4 +298,5 @@ def build_context(
         store=store,
         run_id=run_id,
         settings=settings,
+        auth_profile=profile.name if profile else "",
     )

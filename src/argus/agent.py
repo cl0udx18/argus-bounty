@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .llm import LLMClient
+import httpx
+
+from .config import Settings
+from .llm import LLMClient, LLMError, route
 from .prompts import system_prompt, user_prompt
 from .tools.base import ToolContext, ToolRegistry
 
@@ -38,10 +42,26 @@ def _truncate_result(result: dict[str, Any], max_chars: int) -> str:
     )
 
 
+def build_orchestrator_llm(
+    settings: Settings,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> LLMClient | None:
+    """Create the main reasoning client via the multi-model router.
+
+    Orchestration routes to Google Gemini by default; paid providers are
+    guarded by ``llm.allow_paid_providers``.
+    """
+    if (settings.llm.provider or "none").strip().lower() == "none":
+        return None
+    return route("orchestrate", settings, transport=transport, sleep=sleep)
+
+
 def run_agent(
     ctx: ToolContext,
     registry: ToolRegistry,
-    llm: LLMClient,
+    llm: LLMClient | None,
     inventory: dict[str, Any],
     *,
     max_steps: int | None = None,
@@ -50,6 +70,10 @@ def run_agent(
 ) -> AgentOutcome:
     """Run the LLM tool-calling loop until it finishes or a budget is hit."""
     settings = ctx.settings
+    if llm is None:
+        llm = build_orchestrator_llm(settings)
+        if llm is None:
+            raise LLMError("no LLM provider configured")
     step_limit = max_steps or settings.agent.max_steps
     call_limit = max_tool_calls or settings.agent.max_tool_calls
     max_chars = settings.agent.result_max_chars

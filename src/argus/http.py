@@ -10,12 +10,44 @@ from urllib.parse import urljoin
 import httpx
 
 from .config import HttpSettings
+from .models import AuthProfile
 from .safety import AuthorizationError, GuardContext
 from .storage import Store
 
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 ALLOWED_REQUEST_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 MAX_REQUEST_BODY_BYTES = 1_000_000
+
+_UNSET_PROFILE = object()
+
+
+def resolve_auth_profile(policy: Any, spec: AuthProfile | str | None) -> AuthProfile | None:
+    """Resolve a profile name (or object) against the scope policy."""
+    if spec is None:
+        return None
+    if isinstance(spec, AuthProfile):
+        return spec
+    name = str(spec).strip()
+    if not name:
+        return None
+    profile = policy.get_auth_profile(name) if hasattr(policy, "get_auth_profile") else None
+    if profile is None:
+        available = ", ".join(sorted(getattr(policy, "auth_profiles", {}) or {})) or "(none)"
+        raise ValueError(f"unknown auth profile {name!r}; available profiles: {available}")
+    return profile
+
+
+def _merge_headers(base: dict[str, str] | None, override: dict[str, str] | None) -> dict[str, str]:
+    """Merge headers case-insensitively, letting ``override`` win."""
+    merged: dict[str, str] = {}
+    for key, value in (base or {}).items():
+        merged[str(key)] = str(value)
+    for key, value in (override or {}).items():
+        lowered = str(key).lower()
+        for existing in [name for name in merged if name.lower() == lowered]:
+            del merged[existing]
+        merged[str(key)] = str(value)
+    return merged
 
 
 @dataclass
@@ -80,11 +112,14 @@ class ScopedHttpClient:
         run_id: str = "",
         *,
         transport: httpx.BaseTransport | None = None,
+        auth_profile: AuthProfile | str | None = None,
     ):
         self.guard = guard
         self.settings = settings
         self.store = store
         self.run_id = run_id
+        self.auth_profile = resolve_auth_profile(guard.policy, auth_profile)
+        self.auth_profile_name = self.auth_profile.name if self.auth_profile else ""
         self._client = httpx.Client(
             timeout=httpx.Timeout(settings.timeout),
             verify=settings.verify_tls,
@@ -200,10 +235,18 @@ class ScopedHttpClient:
         max_redirects: int | None = None,
         timeout: float | None = None,
         authorize_initial: bool = True,
+        auth_profile: AuthProfile | str | None | object = _UNSET_PROFILE,
     ) -> HttpResult:
         method = (method or "GET").upper()
         if method not in ALLOWED_REQUEST_METHODS:
             raise ValueError(f"unsupported HTTP method: {method!r}")
+
+        # Resolve which auth profile (if any) applies to this request. Passing
+        # auth_profile=None explicitly sends an unauthenticated request.
+        if auth_profile is _UNSET_PROFILE:
+            profile = self.auth_profile
+        else:
+            profile = resolve_auth_profile(self.guard.policy, auth_profile)  # type: ignore[arg-type]
 
         # Raises OutOfScopeError / PolicyError for the first hop.
         if authorize_initial:
@@ -214,7 +257,7 @@ class ScopedHttpClient:
         limit = self.settings.max_redirects if max_redirects is None else max(0, max_redirects)
         current_url = url
         current_method = method
-        current_headers = dict(headers or {})
+        current_headers = _merge_headers(profile.header_dict() if profile else None, headers)
         current_params = params
         current_json = json_body
         current_data = data

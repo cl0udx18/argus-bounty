@@ -10,18 +10,33 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from argus.storage import Store
+
 ARGUS_BIN = Path(sys.executable).parent / "argus"
 
 SCRUB_ENV = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
     "ARGUS_LLM_PROVIDER",
     "ARGUS_LLM_MODEL",
     "ARGUS_LLM_BASE_URL",
     "ARGUS_LLM_API_KEY",
+    "ARGUS_LLM_ALLOW_PAID_PROVIDERS",
     "ARGUS_DATA_DIR",
     "OPENAI_BASE_URL",
     "OLLAMA_HOST",
+    "GOOGLE_MODEL",
+    "GEMINI_MODEL",
+    "GOOGLE_BASE_URL",
+    "GEMINI_BASE_URL",
+    "GROQ_MODEL",
+    "GROQ_BASE_URL",
+    "DEEPSEEK_MODEL",
+    "DEEPSEEK_BASE_URL",
 )
 
 
@@ -114,7 +129,10 @@ def test_init_and_scope_check_and_tools(tmp_path):
     assert res.returncode == 0
     tools = json.loads(res.stdout)
     names = {t["name"] for t in tools}
-    assert {"http_probe", "record_finding", "check_exposed_files", "crawl_links"} <= names
+    assert {
+        "http_probe", "record_finding", "check_exposed_files", "crawl_links",
+        "check_open_redirect", "check_idor_basic", "nuclei_scan",
+    } <= names
 
     res = run_cli(["--version"], tmp_path)
     assert res.returncode == 0 and "argus" in res.stdout
@@ -387,3 +405,234 @@ def test_run_requires_confirmation_and_validates_targets(tmp_path, local_server)
         tmp_path,
     )
     assert res.returncode == 2 and "kill switch" in res.stderr.lower()
+
+
+def test_cli_auth_profile_selection_unknown_profile_and_snapshot_redaction(
+    tmp_path, local_server
+):
+    write_lab_files(tmp_path, local_server)
+    scope_path = tmp_path / "scope.yaml"
+    scope_path.write_text(
+        scope_path.read_text(encoding="utf-8")
+        + """
+auth:
+  profiles:
+    user:
+      description: "CLI user"
+      headers:
+        Authorization: "Bearer CLI-SECRET-TOKEN"
+      cookies:
+        session: "CLI-SECRET-COOKIE"
+    admin:
+      description: "CLI admin"
+      cookies:
+        session: "CLI-ADMIN-SECRET"
+""",
+        encoding="utf-8",
+    )
+    secrets = ("CLI-SECRET-TOKEN", "CLI-SECRET-COOKIE", "CLI-ADMIN-SECRET")
+
+    res = run_cli(
+        ["run", "--scope", "scope.yaml", "--config", "argus.yaml", "--mode", "recon",
+         "--no-llm", "--yes", "--json", "--data-dir", "state", "--auth-profile", "user"],
+        tmp_path,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["auth_profile"] == "user"
+    for secret in secrets:
+        assert secret not in res.stdout
+
+    store = Store(tmp_path / "state" / "argus.db")
+    try:
+        run = store.get_run(data["run_id"])
+        snapshot = run["config"]
+        assert snapshot["auth"]["active"] == "user"
+        assert snapshot["auth"]["available"] == ["user", "admin"]
+        user_info = snapshot["auth"]["profiles"]["user"]
+        assert user_info["headers"] == ["Authorization"]
+        assert user_info["cookies"] == ["session"]
+        assert user_info["description"] == "CLI user"
+        assert snapshot["auth"]["profiles"]["admin"]["cookies"] == ["session"]
+        serialized = json.dumps(snapshot)
+        for secret in secrets:
+            assert secret not in serialized
+        events = store.list_events(data["run_id"])
+        serialized_events = json.dumps(events)
+        for secret in secrets:
+            assert secret not in serialized_events
+        assert any(
+            event["kind"] == "auth"
+            and event["tool"] == "build_context"
+            and event["decision"] == "selected"
+            for event in events
+        )
+    finally:
+        store.close()
+
+    # Without --auth-profile the run is unauthenticated by default.
+    res = run_cli(
+        ["run", "--scope", "scope.yaml", "--config", "argus.yaml", "--mode", "recon",
+         "--no-llm", "--yes", "--json", "--data-dir", "state"],
+        tmp_path,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["auth_profile"] is None
+    store = Store(tmp_path / "state" / "argus.db")
+    try:
+        snapshot = store.get_run(data["run_id"])["config"]
+        assert snapshot["auth"]["active"] is None
+        assert snapshot["auth"]["available"] == ["user", "admin"]
+    finally:
+        store.close()
+
+    res = run_cli(
+        ["run", "--scope", "scope.yaml", "--config", "argus.yaml", "--mode", "recon",
+         "--no-llm", "--yes", "--json", "--data-dir", "state", "--auth-profile", "ghost"],
+        tmp_path,
+    )
+    assert res.returncode == 2
+    assert "unknown auth profile" in res.stderr
+    assert "user, admin" in res.stderr
+
+
+class FakeGeminiServer:
+    """Minimal Gemini generateContent endpoint for CLI tests."""
+
+    def __init__(self, responses: list[dict], status: int = 200):
+        self.responses = list(responses)
+        self.requests: list[dict] = []
+        self.paths: list[str] = []
+        self.headers: list[dict] = []
+        self.status = status
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                outer.requests.append(body)
+                outer.paths.append(self.path)
+                outer.headers.append(dict(self.headers))
+                if outer.status != 200:
+                    payload = json.dumps({"error": {"message": "fake failure"}}).encode()
+                    status = outer.status
+                else:
+                    payload = json.dumps(outer.responses.pop(0)).encode()
+                    status = 200
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def test_cli_agent_orchestrates_with_google_gemini_by_default(tmp_path, local_server):
+    write_lab_files(tmp_path, local_server)
+    (tmp_path / "argus.yaml").write_text(
+        f"""
+llm:
+  provider: google
+  model: gemini-fake
+  base_url: "{'http://127.0.0.1:0'}"
+  allow_paid_providers: false
+recon:
+  use_ct: false
+  crawl_max_pages: 3
+  crawl_max_depth: 1
+  max_hosts: 2
+  max_probe_urls: 2
+  active_max_urls: 2
+""",
+        encoding="utf-8",
+    )
+    fake = FakeGeminiServer(
+        [
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Auditing CORS configuration"},
+                                {
+                                    "functionCall": {
+                                        "name": "check_security_headers",
+                                        "args": {"url": local_server + "/cors-bad"},
+                                    }
+                                },
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "Final summary: Gemini confirmed the CORS misconfiguration."
+                                }
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
+        ]
+    )
+    # Replace the placeholder base_url with the live fake server port.
+    config_path = tmp_path / "argus.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("http://127.0.0.1:0", fake.base_url),
+        encoding="utf-8",
+    )
+    try:
+        res = run_cli(
+            ["run", "--scope", "scope.yaml", "--config", "argus.yaml", "--mode", "hunt",
+             "--yes", "--json", "--data-dir", "state", "--max-steps", "4"],
+            tmp_path,
+            extra_env={"GOOGLE_API_KEY": "test-google-key"},
+        )
+    finally:
+        fake.close()
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["hunt"]["mode"] == "agent"
+    assert data["hunt"]["provider"] == "google"
+    assert data["hunt"]["model"] == "gemini-fake"
+    assert data["hunt"]["stopped_reason"] == "completed"
+    assert data["hunt"]["tool_calls"] == 1
+    assert "Gemini confirmed" in data["hunt"]["final_message"]
+    titles = {f["title"] for f in data["findings"]}
+    assert "CORS misconfiguration: arbitrary origin reflected with credentials" in titles
+
+    assert len(fake.requests) == 2
+    assert fake.paths[0] == "/v1beta/models/gemini-fake:generateContent"
+    headers0 = {k.lower(): v for k, v in fake.headers[0].items()}
+    assert headers0["x-goog-api-key"] == "test-google-key"
+    first = fake.requests[0]
+    assert "contents" in first and "systemInstruction" in first
+    declarations = first["tools"][0]["functionDeclarations"]
+    assert any(d["name"] == "check_security_headers" for d in declarations)
+    second_parts = fake.requests[1]["contents"][-1]["parts"]
+    assert any("functionResponse" in part for part in second_parts)

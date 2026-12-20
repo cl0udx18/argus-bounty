@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
-from .agent import run_agent
+from .agent import build_orchestrator_llm, run_agent
 from .config import ConfigError, load_settings
 from .llm import LLMError, create_client
 from .pipeline import run_deterministic_hunt, run_quick_probe, run_recon
@@ -183,6 +183,7 @@ def _print_scope_panel(
     targets: list[str],
     active: bool,
     llm_label: str,
+    auth_profile: str = "",
 ) -> None:
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold")
@@ -200,6 +201,11 @@ def _print_scope_panel(
     )
     grid.add_row("Active testing", "ENABLED" if active else "disabled (passive/recon only)")
     grid.add_row("Private IPs", "blocked" if policy.block_private_ips else "allowed")
+    available_profiles = ", ".join(policy.auth_profiles) or "(none)"
+    grid.add_row(
+        "Auth profile",
+        f"{auth_profile or '(unauthenticated)'} · available: {available_profiles}",
+    )
     grid.add_row("Mode", mode)
     grid.add_row("Targets", _esc(", ".join(targets)))
     grid.add_row("Agent", _esc(llm_label))
@@ -316,9 +322,22 @@ def run_command(
         False, "--brute", help="Enable built-in subdomain wordlist (needs --active; blocked if 'bruteforce' is forbidden)."
     ),
     no_llm: bool = typer.Option(False, "--no-llm", help="Skip the LLM agent; run deterministic checks only."),
-    provider: Optional[str] = typer.Option(None, "--provider", help="LLM provider override: openai|anthropic|ollama|none."),
+    provider: Optional[str] = typer.Option(
+        None, "--provider",
+        help="LLM provider override: google|openai|anthropic|ollama|groq|deepseek|none.",
+    ),
     model: Optional[str] = typer.Option(None, "--model", help="LLM model override."),
     base_url: Optional[str] = typer.Option(None, "--base-url", help="LLM API base URL override."),
+    allow_paid_providers: bool = typer.Option(
+        False,
+        "--allow-paid-providers",
+        help="Explicitly allow paid OpenAI/Anthropic providers (default: false).",
+    ),
+    auth_profile: Optional[str] = typer.Option(
+        None,
+        "--auth-profile",
+        help="Named auth profile from scope.yaml (default: unauthenticated).",
+    ),
     max_steps: Optional[int] = typer.Option(None, "--max-steps", help="Override agent.max_steps."),
     max_tool_calls: Optional[int] = typer.Option(None, "--max-tool-calls", help="Override agent.max_tool_calls."),
     data_dir: Optional[str] = typer.Option(None, "--data-dir", help="Directory for state (default: .argus)."),
@@ -359,8 +378,20 @@ def run_command(
             err_console.print("[red]--max-tool-calls must be >= 1[/red]")
             raise typer.Exit(2)
         settings.agent.max_tool_calls = max_tool_calls
+    if allow_paid_providers:
+        settings.llm.allow_paid_providers = True
     if brute:
         settings.recon.subdomain_bruteforce = True
+    selected_auth_profile = ""
+    if auth_profile:
+        selected_auth_profile = auth_profile.strip()
+        if not policy.get_auth_profile(selected_auth_profile):
+            available = ", ".join(policy.auth_profiles) or "(none)"
+            err_console.print(
+                f"[red]unknown auth profile:[/red] {_esc(auth_profile)} "
+                f"(available: {_esc(available)})"
+            )
+            raise typer.Exit(2)
 
     effective_active = bool(active or policy.active_testing)
 
@@ -411,7 +442,9 @@ def run_command(
             )
             raise typer.Exit(2)
         if not json_output:
-            _print_scope_panel(policy, mode, targets, effective_active, llm_label)
+            _print_scope_panel(
+                policy, mode, targets, effective_active, llm_label, selected_auth_profile
+            )
         try:
             confirmed = click.confirm(
                 "Do you confirm you are authorized to test every target in this scope and accept the program's rules?",
@@ -447,6 +480,13 @@ def run_command(
     config_snapshot["targets"] = targets
     config_snapshot["active_testing"] = effective_active
     config_snapshot["brute"] = bool(brute)
+    config_snapshot["auth"] = {
+        "active": selected_auth_profile or None,
+        "available": list(policy.auth_profiles),
+        "profiles": {
+            name: profile.public_info() for name, profile in policy.auth_profiles.items()
+        },
+    }
     run_id = store.create_run(policy.program, str(scope), mode, config_snapshot)
 
     ctx = build_context(
@@ -456,6 +496,7 @@ def run_command(
         run_id,
         active=effective_active,
         kill_switch=KillSwitch(kill_switch_path),
+        auth_profile=selected_auth_profile or None,
     )
     registry = build_default_registry()
 
@@ -479,12 +520,19 @@ def run_command(
             llm_error: str | None = None
             if not no_llm and settings.llm.provider != "none":
                 try:
-                    llm = create_client(settings.llm)
-                except LLMError as exc:
+                    if provider is not None:
+                        # Explicit CLI provider selection keeps the historical
+                        # direct-client path (useful for self-hosted OpenAI-
+                        # compatible test endpoints).
+                        llm = create_client(settings.llm)
+                    else:
+                        llm = build_orchestrator_llm(settings)
+                except (LLMError, ConfigError) as exc:
                     llm_error = str(exc)
             if llm is not None:
+                active_llm_settings = getattr(llm, "settings", settings.llm)
                 progress(
-                    f"Starting agent loop (model={settings.llm.model}, max_steps={settings.agent.max_steps}, "
+                    f"Starting agent loop (model={active_llm_settings.model}, max_steps={settings.agent.max_steps}, "
                     f"max_tool_calls={settings.agent.max_tool_calls})"
                 )
                 try:
@@ -499,8 +547,8 @@ def run_command(
                     )
                     hunted = {
                         "mode": "agent",
-                        "provider": settings.llm.provider,
-                        "model": settings.llm.model,
+                        "provider": active_llm_settings.provider,
+                        "model": active_llm_settings.model,
                         "final_message": outcome.final_message,
                         "steps": outcome.steps,
                         "tool_calls": outcome.tool_calls,
@@ -543,6 +591,7 @@ def run_command(
         "scope_file": str(scope),
         "mode": mode,
         "active_testing": effective_active,
+        "auth_profile": selected_auth_profile or None,
         "llm": {"provider": settings.llm.provider, "model": settings.llm.model},
         "targets": targets,
         "inventory": inventory,

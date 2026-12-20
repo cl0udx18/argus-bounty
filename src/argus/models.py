@@ -48,6 +48,44 @@ class RateLimitConfig:
     max_requests: int = 2000
 
 
+@dataclass(frozen=True)
+class AuthProfile:
+    """A named set of request headers/cookies for one role or session.
+
+    Profiles are declared in ``scope.yaml`` under ``auth`` and are applied by
+    :class:`~argus.http.ScopedHttpClient` to every request unless a tool
+    explicitly overrides the profile (used for cross-role/IDOR testing).
+    """
+
+    name: str
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
+    description: str = ""
+
+    def header_dict(self) -> dict[str, str]:
+        """Return the effective request headers, folding cookies into Cookie."""
+        out = {str(k): str(v) for k, v in self.headers.items()}
+        if self.cookies:
+            cookie_line = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+            existing = next((k for k in out if k.lower() == "cookie"), None)
+            if existing is not None:
+                previous = out[existing].strip().rstrip(";")
+                out[existing] = f"{previous}; {cookie_line}" if previous else cookie_line
+            else:
+                out["Cookie"] = cookie_line
+        return out
+
+    def public_info(self) -> dict[str, Any]:
+        """Metadata safe to expose to the agent / logs (no secret values)."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "headers": sorted(str(k) for k in self.headers),
+            "cookies": sorted(str(k) for k in self.cookies),
+            "authenticated": bool(self.headers or self.cookies),
+        }
+
+
 @dataclass
 class ScopePolicy:
     program: str
@@ -62,6 +100,7 @@ class ScopePolicy:
     engagement: str = ""
     platform: str = ""
     source_path: str = ""
+    auth_profiles: dict[str, AuthProfile] = field(default_factory=dict)
 
     # -- helpers -----------------------------------------------------------
     def in_scope_raw(self) -> list[str]:
@@ -79,3 +118,11 @@ class ScopePolicy:
             e.network is not None and addr.version == e.network.version and addr in e.network
             for e in self.in_scope
         )
+
+    def auth_profile_names(self) -> list[str]:
+        return list(self.auth_profiles)
+
+    def get_auth_profile(self, name: str | None) -> AuthProfile | None:
+        if not name:
+            return None
+        return self.auth_profiles.get(str(name).strip())

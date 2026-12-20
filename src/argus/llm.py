@@ -11,14 +11,23 @@ Provider-neutral message format used by the agent::
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import httpx
 
-from .config import LLMSettings
+from .config import (
+    DEFAULT_BASE_URLS,
+    DEFAULT_MODELS,
+    PAID_PROVIDERS,
+    ConfigError,
+    LLMSettings,
+    Settings,
+)
 
 
 class LLMError(RuntimeError):
@@ -328,6 +337,383 @@ class AnthropicClient(LLMClient):
         )
 
 
+# ---------------------------------------------------------------------------
+# Google Gemini API (AI Studio / generativelanguage.googleapis.com)
+# ---------------------------------------------------------------------------
+def to_gemini_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Translate neutral messages into Gemini ``systemInstruction`` + contents.
+
+    Returns ``(system_text, contents)`` where each content entry is
+    ``{"role": "user"|"model", "parts": [...]}``. Consecutive same-role
+    messages are merged, which Gemini requires for tool responses.
+    """
+    system_parts: list[str] = []
+    contents: list[dict[str, Any]] = []
+    tool_names_by_id: dict[str, str] = {}
+
+    def add(role: str, parts: list[dict[str, Any]]) -> None:
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": list(parts)})
+
+    for message in messages:
+        role = message.get("role")
+        if role == "system":
+            text = str(message.get("content") or "")
+            if text:
+                system_parts.append(text)
+        elif role == "user":
+            add("user", [{"text": str(message.get("content") or " ")}])
+        elif role == "assistant":
+            parts: list[dict[str, Any]] = []
+            if message.get("content"):
+                parts.append({"text": str(message["content"])})
+            for call in message.get("tool_calls") or []:
+                call_id = str(call.get("id") or "")
+                name = str(call.get("name") or "")
+                if call_id:
+                    tool_names_by_id[call_id] = name
+                args = call.get("arguments")
+                parts.append(
+                    {
+                        "functionCall": {
+                            "name": name,
+                            "args": args if isinstance(args, dict) else {},
+                        }
+                    }
+                )
+            if not parts:
+                parts.append({"text": " "})
+            add("model", parts)
+        elif role == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            name = str(message.get("name") or tool_names_by_id.get(call_id) or "")
+            raw_content = message.get("content")
+            response: Any
+            if isinstance(raw_content, dict):
+                response = raw_content
+            elif isinstance(raw_content, list):
+                response = {"result": raw_content}
+            else:
+                text = str(raw_content or " ")
+                try:
+                    parsed = json.loads(text)
+                except (json.JSONDecodeError, TypeError):
+                    response = {"result": text}
+                else:
+                    response = parsed if isinstance(parsed, dict) else {"result": parsed}
+            add(
+                "user",
+                [
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": response,
+                        }
+                    }
+                ],
+            )
+    return "\n\n".join(system_parts), contents
+
+
+def to_gemini_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    declarations = []
+    for tool in tools:
+        declaration: dict[str, Any] = {
+            "name": tool["name"],
+            "description": tool.get("description", ""),
+            "parameters": tool.get("parameters", {"type": "object", "properties": {}}),
+        }
+        declarations.append(declaration)
+    return [{"functionDeclarations": declarations}]
+
+
+class GeminiClient(LLMClient):
+    """Google AI Studio Gemini ``generateContent`` client."""
+
+    def _endpoint_url(self, base_url: str, model: str) -> str:
+        base = (base_url or DEFAULT_BASE_URLS["google"]).rstrip("/")
+        model_name = (model or DEFAULT_MODELS["google"]).strip()
+        if model_name.startswith("models/"):
+            model_name = model_name[len("models/") :]
+        if base.endswith("/v1beta") or base.endswith("/v1"):
+            return f"{base}/models/{model_name}:generateContent"
+        return f"{base}/v1beta/models/{model_name}:generateContent"
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> LLMResponse:
+        s = self.settings
+        system, contents = to_gemini_messages(messages)
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": s.temperature,
+                "maxOutputTokens": s.max_tokens,
+            },
+        }
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if tools:
+            payload["tools"] = to_gemini_tools(tools)
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+        headers = {"x-goog-api-key": s.api_key}
+        url = self._endpoint_url(s.base_url, s.model)
+        data = self._post_json(url, payload, headers)
+
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            error = data.get("error")
+            raise LLMError(f"Gemini response missing 'candidates': {str(error or data)[:300]}")
+        candidate = candidates[0] or {}
+        content = candidate.get("content") or {}
+        parts = content.get("parts") or []
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if "text" in part and not part.get("thought"):
+                text_parts.append(str(part.get("text") or ""))
+            function_call = part.get("functionCall")
+            if isinstance(function_call, dict):
+                raw_args = function_call.get("args")
+                if raw_args is None:
+                    arguments: dict[str, Any] = {}
+                    argument_error = None
+                elif isinstance(raw_args, dict):
+                    arguments = raw_args
+                    argument_error = None
+                else:
+                    arguments = {}
+                    argument_error = "tool arguments must be a JSON object"
+                tool_calls.append(
+                    ToolCall(
+                        id=str(
+                            part.get("id")
+                            or function_call.get("id")
+                            or f"call_{len(tool_calls)}"
+                        ),
+                        name=str(function_call.get("name") or ""),
+                        arguments=arguments,
+                        argument_error=argument_error,
+                    )
+                )
+        usage = data.get("usageMetadata")
+        return LLMResponse(
+            content="".join(text_parts),
+            tool_calls=tool_calls,
+            stop_reason=str(candidate.get("finishReason") or ""),
+            usage=usage if isinstance(usage, dict) else None,
+        )
+
+
+# Alias some callers may expect.
+GoogleClient = GeminiClient
+
+
+def _copy_settings_for_provider(
+    base: LLMSettings,
+    provider: str,
+    *,
+    api_key: str,
+    model: str,
+    base_url: str,
+) -> LLMSettings:
+    new_settings = copy.copy(base)
+    new_settings.provider = provider
+    new_settings.api_key = api_key
+    new_settings.model = model
+    new_settings.base_url = base_url
+    return new_settings
+
+
+def _env_settings() -> LLMSettings:
+    """Build router settings directly from environment variables (no inference)."""
+    settings = LLMSettings()
+    settings.provider = os.environ.get("ARGUS_LLM_PROVIDER", "").strip().lower()
+    settings.model = os.environ.get("ARGUS_LLM_MODEL", "")
+    settings.base_url = os.environ.get("ARGUS_LLM_BASE_URL", "")
+    settings.api_key = os.environ.get("ARGUS_LLM_API_KEY", "")
+    paid_flag = os.environ.get("ARGUS_LLM_ALLOW_PAID_PROVIDERS", "").strip().lower()
+    if paid_flag:
+        if paid_flag in ("true", "yes", "1", "on"):
+            settings.allow_paid_providers = True
+        elif paid_flag in ("false", "no", "0", "off"):
+            settings.allow_paid_providers = False
+        else:
+            raise ConfigError("ARGUS_LLM_ALLOW_PAID_PROVIDERS must be true or false")
+    settings.google_api_key = (
+        os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+    )
+    settings.google_model = os.environ.get("GEMINI_MODEL") or os.environ.get("GOOGLE_MODEL") or ""
+    settings.google_base_url = (
+        os.environ.get("GEMINI_BASE_URL") or os.environ.get("GOOGLE_BASE_URL") or ""
+    )
+    settings.groq_api_key = os.environ.get("GROQ_API_KEY", "")
+    settings.groq_model = os.environ.get("GROQ_MODEL", "")
+    settings.groq_base_url = os.environ.get("GROQ_BASE_URL", "")
+    settings.deepseek_api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+    settings.deepseek_model = os.environ.get("DEEPSEEK_MODEL", "")
+    settings.deepseek_base_url = os.environ.get("DEEPSEEK_BASE_URL", "")
+    return settings
+
+
+def _coerce_llm_settings(
+    settings: Settings | LLMSettings | None,
+) -> tuple[LLMSettings, bool]:
+    """Return (llm_settings, came_from_env_only)."""
+    if settings is None:
+        return _env_settings(), True
+    if isinstance(settings, Settings):
+        return copy.copy(settings.llm), False
+    if isinstance(settings, LLMSettings):
+        return copy.copy(settings), False
+    raise ConfigError(f"unsupported settings object for route(): {type(settings).__name__}")
+
+
+def _provider_details(
+    base: LLMSettings,
+    provider: str,
+    *,
+    from_env_only: bool,
+) -> tuple[str, str, str]:
+    """Resolve (api_key, model, base_url) for a routing target."""
+    if provider == "google":
+        key = base.google_api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+        model = base.google_model or os.environ.get("GEMINI_MODEL") or os.environ.get("GOOGLE_MODEL") or DEFAULT_MODELS["google"]
+        url = base.google_base_url or os.environ.get("GEMINI_BASE_URL") or os.environ.get("GOOGLE_BASE_URL") or DEFAULT_BASE_URLS["google"]
+    elif provider == "groq":
+        key = base.groq_api_key or os.environ.get("GROQ_API_KEY") or ""
+        model = base.groq_model or os.environ.get("GROQ_MODEL") or DEFAULT_MODELS["groq"]
+        url = base.groq_base_url or os.environ.get("GROQ_BASE_URL") or DEFAULT_BASE_URLS["groq"]
+    elif provider == "deepseek":
+        key = base.deepseek_api_key or os.environ.get("DEEPSEEK_API_KEY") or ""
+        model = base.deepseek_model or os.environ.get("DEEPSEEK_MODEL") or DEFAULT_MODELS["deepseek"]
+        url = base.deepseek_base_url or os.environ.get("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URLS["deepseek"]
+    elif provider == "ollama":
+        host = os.environ.get("OLLAMA_HOST", "")
+        if host and not host.startswith("http"):
+            host = f"http://{host}"
+        if host and not host.rstrip("/").endswith("/v1"):
+            host = host.rstrip("/") + "/v1"
+        key = "ollama"
+        model = base.model if (base.provider == "ollama" and base.model) else DEFAULT_MODELS["ollama"]
+        url = (base.base_url if (base.provider == "ollama" and base.base_url) else "") or host or DEFAULT_BASE_URLS["ollama"]
+    elif provider == "openai":
+        key = os.environ.get("OPENAI_API_KEY") or ""
+        model = DEFAULT_MODELS["openai"]
+        url = os.environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URLS["openai"]
+    elif provider == "anthropic":
+        key = os.environ.get("ANTHROPIC_API_KEY") or ""
+        model = DEFAULT_MODELS["anthropic"]
+        url = DEFAULT_BASE_URLS["anthropic"]
+    else:
+        raise ConfigError(f"unsupported llm provider {provider!r}")
+
+    # If the base settings explicitly target this provider, honor its values.
+    if base.provider == provider:
+        if base.model:
+            model = base.model
+        if base.base_url:
+            url = base.base_url
+        if base.api_key:
+            key = base.api_key
+    elif provider in PAID_PROVIDERS and base.api_key and base.provider in ("", "auto"):
+        key = key or base.api_key
+    return key, model, url
+
+
+def _paid_guard(provider: str, settings: LLMSettings) -> None:
+    if provider in PAID_PROVIDERS and not settings.allow_paid_providers:
+        raise ConfigError(
+            f"provider {provider!r} is a paid provider and llm.allow_paid_providers is false; "
+            "set llm.allow_paid_providers: true (or pass --allow-paid-providers) to enable it, "
+            "or use the free/routed providers (google/groq/deepseek/ollama)"
+        )
+
+
+def route(
+    task_type: str,
+    settings: Settings | LLMSettings | None = None,
+    *,
+    provider: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> LLMClient:
+    """Pick an LLM client for a task type.
+
+    Routing rules:
+      * ``orchestrate`` -> Google Gemini (AI Studio key)
+      * ``bulk``        -> Groq (if ``GROQ_API_KEY``) else DeepSeek (if
+                           ``DEEPSEEK_API_KEY``) else local Ollama
+      * ``local_only``  -> always local Ollama
+
+    Paid providers (OpenAI / Anthropic) are refused unless
+    ``llm.allow_paid_providers`` is true.
+    """
+    task = (task_type or "").strip().lower()
+    valid_tasks = {"orchestrate", "bulk", "local_only"}
+    known_providers = {"google", "groq", "deepseek", "ollama", "openai", "anthropic"}
+    explicit_provider = (provider or "").strip().lower() or None
+    if explicit_provider is None and task in known_providers:
+        # Convenience: allow route("openai") etc. as an explicit provider request
+        # (still subject to the paid-provider guard).
+        explicit_provider = task
+        task = "orchestrate"
+    if task not in valid_tasks:
+        raise ConfigError(
+            f"unknown route task {task_type!r}; expected one of orchestrate, bulk, local_only"
+        )
+
+    base, from_env_only = _coerce_llm_settings(settings)
+
+    def _route_bulk() -> str:
+        if _provider_details(base, "groq", from_env_only=from_env_only)[0]:
+            return "groq"
+        if _provider_details(base, "deepseek", from_env_only=from_env_only)[0]:
+            return "deepseek"
+        return "ollama"
+
+    # Refuse paid providers before doing anything that could call out.
+    if explicit_provider is not None:
+        if explicit_provider not in known_providers:
+            raise ConfigError(
+                f"unsupported llm provider {explicit_provider!r} "
+                "(expected google, groq, deepseek, ollama, openai or anthropic)"
+            )
+        _paid_guard(explicit_provider, base)
+        chosen = explicit_provider
+    elif base.provider in PAID_PROVIDERS and task != "local_only":
+        # A paid provider configured in argus.yaml / inferred from its API key
+        # is never used automatically while allow_paid_providers is false.
+        _paid_guard(base.provider, base)
+        chosen = base.provider if task == "orchestrate" else _route_bulk()
+    elif task == "orchestrate":
+        chosen = "google"
+    elif task == "local_only":
+        chosen = "ollama"
+    else:  # bulk
+        chosen = _route_bulk()
+
+    key, model, url = _provider_details(base, chosen, from_env_only=from_env_only)
+    if chosen in ("google", "groq", "deepseek", "openai", "anthropic") and not key:
+        hints = {
+            "google": "GOOGLE_API_KEY or GEMINI_API_KEY",
+            "groq": "GROQ_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+        }
+        raise ConfigError(
+            f"route({task_type!r}) selected provider {chosen!r} but no API key was found; "
+            f"set {hints[chosen]} (or configure llm.api_key)"
+        )
+    final_settings = _copy_settings_for_provider(
+        base, chosen, api_key=key, model=model, base_url=url
+    )
+    return create_client(final_settings, transport=transport, sleep=sleep)  # type: ignore[return-value]
+
+
 def create_client(
     settings: LLMSettings,
     *,
@@ -337,8 +723,17 @@ def create_client(
     provider = (settings.provider or "none").strip().lower()
     if provider in ("", "none"):
         return None
-    if provider in ("openai", "ollama"):
-        return OpenAICompatibleClient(settings, transport=transport, sleep=sleep)
+    if provider == "google":
+        return GeminiClient(settings, transport=transport, sleep=sleep)
+    if provider in ("openai", "ollama", "groq", "deepseek"):
+        active = settings
+        if not active.base_url:
+            active = copy.copy(settings)
+            active.base_url = DEFAULT_BASE_URLS[provider]
+        if not active.model:
+            active = active if active is not settings else copy.copy(settings)
+            active.model = DEFAULT_MODELS[provider]
+        return OpenAICompatibleClient(active, transport=transport, sleep=sleep)
     if provider == "anthropic":
         return AnthropicClient(settings, transport=transport, sleep=sleep)
     raise LLMError(f"unsupported LLM provider: {provider!r}")

@@ -26,7 +26,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from .models import RateLimitConfig, ScopeDecision, ScopeEntry, ScopePolicy
+from .models import AuthProfile, RateLimitConfig, ScopeDecision, ScopeEntry, ScopePolicy
 
 _HOST_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
 _HOST_RE = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
@@ -422,6 +422,110 @@ def _as_bool(value: object, name: str) -> bool:
     raise ScopeError(f"'{name}' must be true or false")
 
 
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'()*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _parse_header_map(raw: object, field_name: str, *, cookie: bool = False) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ScopeError(f"{field_name} must be a mapping of names to values")
+    out: dict[str, str] = {}
+    name_re = _COOKIE_NAME_RE if cookie else _HEADER_NAME_RE
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ScopeError(f"{field_name} names must be non-empty strings")
+        name = key.strip()
+        if any(ch in name for ch in "\r\n") or ":" in name or (cookie and ";" in name):
+            raise ScopeError(f"invalid name {key!r} in {field_name}")
+        if not name_re.match(name):
+            raise ScopeError(f"invalid name {key!r} in {field_name}")
+        if isinstance(value, (dict, list)):
+            raise ScopeError(f"{field_name}.{name} must be a plain string value")
+        if value is None:
+            value = ""
+        text = str(value)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+            raise ScopeError(f"{field_name}.{name} must not contain control characters or newlines")
+        if cookie and ";" in text:
+            raise ScopeError(f"cookie {name!r} value must not contain ';'")
+        out[name] = text
+    return out
+
+
+def _parse_auth_profiles(raw: object) -> dict[str, AuthProfile]:
+    """Parse the optional ``auth`` scope section into named profiles.
+
+    Both the nested canonical form and the flat shorthand are accepted::
+
+        auth:
+          profiles:
+            user: {headers: {...}, cookies: {...}}
+            admin: {headers: {...}}
+
+        auth:
+          user: {cookies: {session: "..."}}
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ScopeError("'auth' must be a mapping of profile names to profile definitions")
+    if "profiles" in raw:
+        extra = set(raw) - {"profiles"}
+        if extra:
+            raise ScopeError(
+                "unknown key(s) in 'auth': " + ", ".join(sorted(str(k) for k in extra))
+                + " (use 'auth.profiles' for named profiles)"
+            )
+        raw = raw.get("profiles")
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ScopeError("'auth.profiles' must be a mapping of profile names to profiles")
+
+    profiles: dict[str, AuthProfile] = {}
+    for raw_name, definition in raw.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ScopeError("auth profile names must be non-empty strings")
+        name = raw_name.strip()
+        if name in profiles:
+            raise ScopeError(f"duplicate auth profile name: {name!r}")
+        if definition is None:
+            definition = {}
+        if not isinstance(definition, dict):
+            raise ScopeError(f"auth profile {name!r} must be a mapping")
+        unknown = set(definition) - {"headers", "cookies", "description"}
+        if unknown:
+            raise ScopeError(
+                f"unknown key(s) in auth profile {name!r}: {', '.join(sorted(str(k) for k in unknown))}"
+            )
+        headers = _parse_header_map(definition.get("headers"), f"auth.profiles.{name}.headers")
+        raw_cookies = definition.get("cookies")
+        if isinstance(raw_cookies, str):
+            cookie_map: dict[str, object] = {}
+            for part in raw_cookies.split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                if "=" not in part:
+                    raise ScopeError(
+                        f"auth.profiles.{name}.cookies entries must be 'name=value' pairs"
+                    )
+                cname, cvalue = part.split("=", 1)
+                cookie_map[cname.strip()] = cvalue.strip()
+            raw_cookies = cookie_map
+        cookies = _parse_header_map(
+            raw_cookies, f"auth.profiles.{name}.cookies", cookie=True
+        )
+        raw_description = definition.get("description")
+        if raw_description is not None and not isinstance(raw_description, str):
+            raise ScopeError(f"auth profile {name!r} description must be a string")
+        description = raw_description or ""
+        profiles[name] = AuthProfile(name=name, headers=headers, cookies=cookies, description=description)
+    return profiles
+
+
 _KNOWN_SCOPE_KEYS = frozenset(
     {
         "program",
@@ -435,6 +539,7 @@ _KNOWN_SCOPE_KEYS = frozenset(
         "rate_limit",
         "block_private_ips",
         "active_testing",
+        "auth",
     }
 )
 
@@ -480,6 +585,8 @@ def load_scope_dict(data: object, source_path: str = "") -> ScopePolicy:
     if rate.requests_per_second <= 0 or rate.concurrency < 1 or rate.max_requests < 1:
         raise ScopeError("rate_limit values must be positive")
 
+    auth_profiles = _parse_auth_profiles(data.get("auth"))
+
     return ScopePolicy(
         program=str(data.get("program") or "Unnamed program"),
         in_scope=in_scope,
@@ -493,6 +600,7 @@ def load_scope_dict(data: object, source_path: str = "") -> ScopePolicy:
         engagement=str(data.get("engagement") or ""),
         platform=str(data.get("platform") or ""),
         source_path=source_path,
+        auth_profiles=auth_profiles,
     )
 
 

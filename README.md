@@ -30,7 +30,8 @@ Argus is a testing tool. Using it against systems you do not own or have explici
 - **Kill switch.** Create `<data-dir>/STOP` at any time to halt all tool activity and the agent loop.
 - **Full audit trail.** Every authorization decision (allowed/denied), tool invocation and HTTP request is stored in SQLite and inspectable with `argus runs show`.
 - **Provider-agnostic LLM layer.** OpenAI-compatible endpoints (OpenAI, Ollama, vLLM, LM Studio, LiteLLM, …) and Anthropic, with deterministic fallback (`--no-llm` or automatic fallback on LLM failure).
-- **12 built-in tools.** DNS, CT subdomain enumeration, TLS inspection, HTTP probe, crawler with JS endpoint extraction, security header/cookie/CORS audit, exposure/content discovery, raw scoped HTTP request, finding recording, inventory/scope introspection.
+- **15 built-in tools.** DNS, CT subdomain enumeration, TLS inspection, HTTP probe, crawler with JS endpoint extraction, security header/cookie/CORS audit, exposure/content discovery, deterministic open-redirect and basic cross-profile IDOR checks, wrapped `nuclei` scanning (when installed), raw scoped HTTP request, finding recording, inventory/scope introspection.
+- **Named auth profiles.** Declare `user`, `admin`, ... header/cookie sessions in `scope.yaml`, select one per run with `--auth-profile`, and use two profiles for IDOR replay; secrets are redacted from snapshots, audit events and finding evidence.
 - **Evidence-backed findings.** Findings require non-empty evidence, targets are validated against scope, duplicates are deduplicated, and CORS reflection + exposed-file findings are recorded automatically with request/response evidence.
 - **Local-lab friendly.** `argus init --lab` produces a ready scope for OWASP Juice Shop at `http://localhost:3000`.
 
@@ -245,9 +246,23 @@ in_scope:                      # REQUIRED, non-empty
   - "example.com"
 
 out_of_scope: []               # evaluated first; always wins over in_scope
+
+auth:                          # optional named session profiles (default: unauthenticated)
+  profiles:
+    user:
+      description: "Low-privilege user session"
+      headers:
+        Authorization: "Bearer REPLACE_ME"
+      cookies:
+        session: "REPLACE_ME"
+    admin:
+      cookies:
+        session: "REPLACE_ME_ADMIN"
 ```
 
-Defaults when omitted: `program="Unnamed program"`, `rate_limit={5 req/s, concurrency 4, max_requests 2000}`, `block_private_ips=true`, `active_testing=false`, `forbidden=[]`, `forbidden_methods=[DELETE, CONNECT, TRACE]`, `out_of_scope=[]`.
+Defaults when omitted: `program="Unnamed program"`, `rate_limit={5 req/s, concurrency 4, max_requests 2000}`, `block_private_ips=true`, `active_testing=false`, `forbidden=[]`, `forbidden_methods=[DELETE, CONNECT, TRACE]`, `out_of_scope=[]`, `auth={}`.
+
+Auth profiles accept `headers` and/or `cookies` (a mapping or a `name=value; ...` string) plus an optional `description`. The flat shorthand `auth: {user: {...}}` is also accepted. Select a profile with `argus run --auth-profile user`; profile secrets are never printed in config snapshots/audit events and are redacted from IDOR evidence.
 
 Common examples of scope entries:
 
@@ -274,10 +289,21 @@ Note: subdomain enumeration (`subdomain_enum`) uses crt.sh certificate transpare
 
 ```yaml
 llm:
-  provider: auto        # auto | none | openai | anthropic | ollama
+  provider: auto        # auto | none | google | openai | anthropic | ollama | groq | deepseek
   model: ""             # defaults per provider (see below)
   base_url: ""          # defaults per provider
   api_key: ""           # prefer env vars; config snapshot stores "***"
+  allow_paid_providers: false  # route() refuses openai/anthropic unless true
+  # Optional per-provider overrides (also read from GEMINI_* / GROQ_* / DEEPSEEK_* env vars):
+  google_api_key: ""    # alias: gemini_api_key
+  google_model: "gemini-2.5-flash"
+  google_base_url: "https://generativelanguage.googleapis.com"
+  groq_api_key: ""
+  groq_model: "llama-3.3-70b-versatile"
+  groq_base_url: "https://api.groq.com/openai/v1"
+  deepseek_api_key: ""
+  deepseek_model: "deepseek-chat"
+  deepseek_base_url: "https://api.deepseek.com/v1"
   temperature: 0.2
   max_tokens: 2048
   timeout: 120
@@ -315,8 +341,13 @@ data_dir: ".argus"          # SQLite DB + kill switch live here
 | `ARGUS_LLM_MODEL` | Overrides `llm.model` |
 | `ARGUS_LLM_BASE_URL` | Overrides `llm.base_url` |
 | `ARGUS_LLM_API_KEY` | Overrides `llm.api_key` (preferred over file) |
+| `ARGUS_LLM_ALLOW_PAID_PROVIDERS` | Overrides `llm.allow_paid_providers` (`true`/`false`) |
 | `OPENAI_API_KEY` | Used for OpenAI provider and for `auto` inference |
 | `ANTHROPIC_API_KEY` | Used for Anthropic provider and for `auto` inference |
+| `GOOGLE_API_KEY` / `GEMINI_API_KEY` | Google AI Studio key for Gemini / `auto` inference |
+| `GEMINI_MODEL`, `GEMINI_BASE_URL` (aliases `GOOGLE_MODEL`, `GOOGLE_BASE_URL`) | Google provider model/base URL |
+| `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL` | Groq bulk-parsing provider |
+| `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL` | DeepSeek bulk-parsing provider |
 | `OPENAI_BASE_URL` | Default base URL when provider is `openai` |
 | `OLLAMA_HOST` | Default base URL when provider is `ollama` (normalized to `.../v1`) |
 | `ARGUS_DATA_DIR` | Overrides `data_dir` (and the default for `runs --data-dir`) |
@@ -327,17 +358,22 @@ Precedence: CLI flags (`--provider`, `--model`, `--base-url`, `--data-dir`, `--n
 
 | Provider | Default model | Default base URL | Key |
 |---|---|---|---|
-| `openai` | `gpt-4o-mini` | `https://api.openai.com/v1` | `ARGUS_LLM_API_KEY` or `OPENAI_API_KEY` (required) |
-| `anthropic` | `claude-sonnet-4-5` | `https://api.anthropic.com` | `ARGUS_LLM_API_KEY` or `ANTHROPIC_API_KEY` (required) |
+| `google` | `gemini-2.5-flash` | `https://generativelanguage.googleapis.com` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` (required) |
+| `openai` | `gpt-4o-mini` | `https://api.openai.com/v1` | `ARGUS_LLM_API_KEY` or `OPENAI_API_KEY` (required; paid) |
+| `anthropic` | `claude-sonnet-5` | `https://api.anthropic.com` | `ARGUS_LLM_API_KEY` or `ANTHROPIC_API_KEY` (required; paid) |
+| `groq` | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` (required) |
+| `deepseek` | `deepseek-chat` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` (required) |
 | `ollama` | `qwen2.5:7b` | `http://localhost:11434/v1` | dummy (`ollama`), not required |
 | `openai` + custom `base_url` | any | e.g. vLLM / LM Studio / LiteLLM / OpenRouter | whatever the endpoint expects |
 | `none` | — | — | disables the agent (deterministic mode) |
-| `auto` (default when unset) | inferred | inferred | `OPENAI_API_KEY` → `openai`; else `ANTHROPIC_API_KEY` → `anthropic`; else `none` |
+| `auto` (default when unset) | inferred | inferred | `GOOGLE_API_KEY`/`GEMINI_API_KEY` → `google`; else `OPENAI_API_KEY` → `openai`; else `ANTHROPIC_API_KEY` → `anthropic`; else `GROQ_API_KEY` → `groq`; else `DEEPSEEK_API_KEY` → `deepseek`; else `none` |
 
 Notes:
 
-- The generated `argus.yaml` template uses `provider: auto` so setting `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is enough to enable the agent. Explicitly writing `provider: none` disables inference.
-- Provider clients retry transient failures (HTTP 408/409/429/5xx and transport errors) twice with backoff, translate the neutral tool-calling message format to OpenAI chat-completions or Anthropic Messages API, and parse tool calls including invalid-JSON arguments (surfaced back to the model as `invalid_arguments`).
+- The generated `argus.yaml` template uses `provider: auto` so setting a provider key is enough to enable the agent. Explicitly writing `provider: none` disables inference.
+- **Multi-model routing.** `route("orchestrate")` (used by the main agent loop) selects Google Gemini; `route("bulk")` selects Groq when `GROQ_API_KEY` is set, else DeepSeek when `DEEPSEEK_API_KEY` is set, else local Ollama; `route("local_only")` always selects Ollama.
+- **Paid-provider guardrail.** `route()` refuses `openai`/`anthropic` with a config error unless `llm.allow_paid_providers: true` (or `--allow-paid-providers` / `ARGUS_LLM_ALLOW_PAID_PROVIDERS=true`). Explicit `argus run --provider ...` selections keep the direct client path.
+- Provider clients retry transient failures (HTTP 408/409/429/5xx and transport errors) twice with backoff, translate the neutral tool-calling message format to OpenAI chat-completions, Anthropic Messages or Gemini `generateContent` function calling, and parse tool calls including invalid-JSON arguments (surfaced back to the model as `invalid_arguments`).
 - If the agent hits an LLM error mid-run, the run falls back to the deterministic hunt and records `llm_error` in the summary.
 - Use `--base-url` with `--provider openai` to point at any OpenAI-compatible gateway. For example, local Ollama: `argus run --provider ollama --model qwen2.5:7b`.
 
@@ -370,15 +406,17 @@ Writes `scope.yaml`, `argus.yaml` and `.env.example` to the target directory. Ex
 | `--active` | Enable active testing, overriding `active_testing: false` in the scope |
 | `--brute` | Enable the built-in subdomain wordlist (needs `--active`; blocked if `bruteforce` is forbidden) |
 | `--no-llm` | Skip the LLM agent; run deterministic checks only |
-| `--provider`, `--model`, `--base-url` | LLM overrides: `openai`, `anthropic`, `ollama`, `none` |
+| `--provider`, `--model`, `--base-url` | LLM overrides: `google`, `openai`, `anthropic`, `ollama`, `groq`, `deepseek`, `none` |
+| `--allow-paid-providers` | Explicitly allow paid `openai`/`anthropic` via `route()` (default: false) |
+| `--auth-profile NAME` | Named auth profile from `scope.yaml` (default: unauthenticated) |
 | `--max-steps N`, `--max-tool-calls N` | Override agent budgets |
 | `--data-dir DIR` | State directory (default `.argus` or config `data_dir`) |
 | `--yes`, `-y` | Skip the interactive authorization confirmation |
 | `--json` | Emit the full machine-readable run summary |
 
-Exit codes: `0` success, `1` run failure / aborted confirmation / missing run, `2` invalid mode, scope error, config error, out-of-scope explicit target, missing `--yes` in non-interactive mode, or engaged kill switch before start, `130` interrupted with Ctrl-C.
+Exit codes: `0` success, `1` run failure / aborted confirmation / missing run, `2` invalid mode, scope error, config error, out-of-scope explicit target, unknown `--auth-profile`, missing `--yes` in non-interactive mode, or engaged kill switch before start, `130` interrupted with Ctrl-C.
 
-The `--json` summary includes: `run_id`, `program`, `scope_file`, `mode`, `active_testing`, `llm`, `targets`, `inventory`, `hunt`, `guard` (requests used/remaining/max, denials by kind, tool authorizations), `assets` (counts by kind), `findings`, `requests_recorded`, `notes`.
+The `--json` summary includes: `run_id`, `program`, `scope_file`, `mode`, `active_testing`, `auth_profile`, `llm`, `targets`, `inventory`, `hunt`, `guard` (requests used/remaining/max, denials by kind, tool authorizations), `assets` (counts by kind), `findings`, `requests_recorded`, `notes`.
 
 ### `argus runs list` / `argus runs show`
 
@@ -399,6 +437,9 @@ Run `argus tools` to see the registry (or `argus tools --json`). Every tool call
 | `crawl_links` | `crawl` | no | BFS crawl within the same host (bounded by `max_pages`/`max_depth`); extracts links, external link samples, scripts, forms and endpoint candidates from HTML and inline JavaScript. Out-of-scope links are never fetched | `url` + `endpoint` assets |
 | `check_security_headers` | `header_audit` | no | Checks missing security headers (CSP, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, HSTS on HTTPS, X-Frame-Options), cookie flags (HttpOnly, Secure on HTTPS, SameSite), version-leaking headers, and sends a single GET with a unique `Origin` to probe CORS reflection | CORS findings (high when origin reflected + credentials, low when reflected without credentials; `*` is informational only) |
 | `check_exposed_files` | `content_discovery` | **yes** | Probes 24 sensitive paths (`.git/HEAD`, `.git/config`, `.env*`, `.aws/credentials`, `.svn`, `.hg`, `.DS_Store`, backup archives, SQL dumps, `config.php.bak`, `phpinfo.php`, `server-status`, Spring Actuator, Swagger/OpenAPI) with regex/magic-byte signature matching and SPA-fallback detection via a random-path baseline | `exposure` assets + findings (except Swagger/OpenAPI specs, which are recorded as assets only) |
+| `check_open_redirect` | `http_probe` | no | Probes `redirect`, `url`, `next`, `return`, `continue`, `dest` (or custom params) with an external marker URL and inspects the raw `Location`; out-of-scope redirects are blocked and never followed | `open_redirect` findings |
+| `check_idor_basic` | `http_probe` | no | Replays a numeric/UUID object URL under two named auth profiles; flags when the second profile gets HTTP 200 with a similar body shape; skips when fewer than two profiles exist | `idor` finding with both redacted responses as evidence |
+| `nuclei_scan` | `http_active` | **yes** | Runs local `nuclei -jsonl -severity medium,high,critical` against URLs authorized in this run, with the run's rate limit and HTTP timeout; parses JSONL and records findings. Fails gracefully (`ok: false`, `"nuclei not found on PATH"`) when the binary is absent | Findings via `record_finding` |
 | `http_request` | `http_probe` / `http_active` | non-GET methods | Send a single scoped request (`GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`; `DELETE`/`CONNECT`/`TRACE` rejected) with headers/params/JSON/form/raw body; redirects followed with per-hop scope checks | `url` asset |
 | `record_finding` | `finding` | no | Record an evidence-backed finding. Validates enums, requires non-empty evidence, checks that the target is in scope, and deduplicates identical findings | `finding` |
 | `list_assets` | `local` | no | List assets discovered in the current run (optional `kind` filter) | — |
@@ -421,6 +462,9 @@ Findings live in SQLite and are shown in `argus run` output and `argus runs show
 
 - `check_exposed_files` records signature-matched exposures with HTTP status, matched signature and a response snippet as evidence.
 - `check_security_headers` records CORS reflection issues with the probe Origin, returned ACAO/ACAC headers as evidence.
+- `check_open_redirect` records unvalidated external `Location` reflection for each vulnerable parameter.
+- `check_idor_basic` records cross-profile object reads with both redacted request/response summaries.
+- `nuclei_scan` records parsed nuclei matches (category inferred from template/tags, request/curl snippets redacted).
 - The agent records verified issues via `record_finding` (instructed by the system prompt to cite exact tool output and never fabricate findings).
 - `record_finding` rejects targets not covered by the scope policy, empty evidence, and invalid severity/confidence/category values.
 
@@ -556,9 +600,9 @@ Known limitations of this version:
 
 - **No triage or reporting** — by design. Findings are validated and stored with evidence only.
 - **No headless browser / JavaScript execution.** Crawling parses HTML and inline JS statically; SPAs that render entirely client-side will not be fully explored.
-- **Limited exploitation checks.** Beyond headers/cookies/CORS and exposed files, vulnerability validation relies on the LLM driving `http_request` with a few targeted requests. There are no built-in scanners for SQLi/XSS/SSRF etc.
-- **No authentication/session management.** Custom headers can be passed to `http_request` by the agent, but there is no credential store or login flow for authenticated scopes.
-- **Deterministic mode is conservative.** Without an LLM it only performs header/CORS audits (in recon) and exposure checks (when active), not broader validation.
+- **Limited exploitation checks.** Beyond headers/cookies/CORS, exposed files, deterministic open-redirect/IDOR replay and optional `nuclei_scan`, vulnerability validation relies on the LLM driving `http_request` with a few targeted requests. There are no built-in SQLi/XSS/SSRF scanners.
+- **Static auth profiles only.** Named header/cookie profiles cover authenticated testing and cross-profile IDOR replay, but there is no automated login flow, token refresh or cookie jar persistence.
+- **Deterministic mode is conservative.** Without an LLM it only performs header/CORS audits (in recon) and exposure checks (when active), not broader validation. `nuclei_scan` is available to the agent when the local binary is installed.
 - **DNS/CT/private-IP nuances.** Private-IP protection resolves the hostname at check time (DNS rebinding between check and connect is not fully mitigated), and unresolvable hosts are allowed lexically so a broken resolver does not block passive testing. CT enumeration queries crt.sh directly and is not covered by the target rate limiter.
 - **In-memory rate limiter.** Request budget/rate state resets per run; there is no cross-run quota tracking.
 

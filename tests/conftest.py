@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -116,6 +118,68 @@ class TestHandler(BaseHTTPRequestHandler):
             self._send(200, b"PK\x03\x04fakezipcontent", "application/zip")
         elif path == "/swagger.json":
             self._send(200, '{"swagger": "2.0", "paths": {}}', "application/json")
+        elif path == "/whoami":
+            payload = {
+                "authorization": self.headers.get("Authorization", ""),
+                "cookie": self.headers.get("Cookie", ""),
+                "x_test": self.headers.get("X-Test", ""),
+            }
+            self._send(200, json.dumps(payload), "application/json")
+        elif path == "/open-redirect":
+            query = parse_qs(urlsplit(self.path).query)
+            target = ""
+            for name in ("redirect", "url", "next", "return", "continue", "dest"):
+                if query.get(name):
+                    target = query[name][0]
+                    break
+            if target:
+                self._send(302, "", headers={"Location": target})
+            else:
+                self._send(200, "<html><title>No redirect</title></html>")
+        elif path == "/open-redirect-safe":
+            query = parse_qs(urlsplit(self.path).query)
+            target = ""
+            for name in ("redirect", "url", "next", "return", "continue", "dest"):
+                if query.get(name):
+                    target = query[name][0]
+                    break
+            if target.startswith("/") and not target.startswith("//"):
+                self._send(302, "", headers={"Location": target})
+            else:
+                self._send(200, "<html><title>Rejected redirect</title></html>")
+        elif path.startswith("/api/vuln/"):
+            ident = path.rsplit("/", 1)[1]
+            auth = self.headers.get("Authorization", "")
+            cookie = self.headers.get("Cookie", "")
+            if auth or cookie:
+                body = json.dumps(
+                    {
+                        "id": ident,
+                        "owner": "alice",
+                        "email": "alice@example.test",
+                        "token": "super-secret-token",
+                        "role": "user",
+                    }
+                )
+                self._send(
+                    200,
+                    body,
+                    "application/json",
+                    headers={"Set-Cookie": "srv=server-secret; Path=/"},
+                )
+            else:
+                self._send(401, json.dumps({"error": "auth required"}), "application/json")
+        elif path.startswith("/api/safe/"):
+            ident = path.rsplit("/", 1)[1]
+            auth = self.headers.get("Authorization", "")
+            cookie = self.headers.get("Cookie", "")
+            if "Bearer user-token" in auth or "session=user-cookie" in cookie:
+                body = json.dumps(
+                    {"id": ident, "owner": "alice", "email": "alice@example.test"}
+                )
+                self._send(200, body, "application/json")
+            else:
+                self._send(403, json.dumps({"error": "forbidden"}), "application/json")
         elif self.command in ("POST", "PUT", "PATCH", "DELETE"):
             self._send(200, f"method {self.command} received", "text/plain")
         else:
@@ -143,6 +207,39 @@ def local_server():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+LLM_ENV_KEYS = (
+    "ARGUS_LLM_PROVIDER",
+    "ARGUS_LLM_MODEL",
+    "ARGUS_LLM_BASE_URL",
+    "ARGUS_LLM_API_KEY",
+    "ARGUS_LLM_ALLOW_PAID_PROVIDERS",
+    "ARGUS_DATA_DIR",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "OLLAMA_HOST",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_MODEL",
+    "GEMINI_MODEL",
+    "GOOGLE_BASE_URL",
+    "GEMINI_BASE_URL",
+    "GROQ_API_KEY",
+    "GROQ_MODEL",
+    "GROQ_BASE_URL",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_MODEL",
+    "DEEPSEEK_BASE_URL",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_llm_environment(monkeypatch):
+    """Keep host LLM provider credentials from leaking into tests."""
+    for key in LLM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
 
 
 def make_policy(
@@ -199,13 +296,20 @@ def make_ctx(
     resolver=None,
     transport=None,
     run_id: str | None = None,
+    auth_profile: str | None = None,
 ):
     """Build a ToolContext backed by a temp SQLite store."""
     store = Store(tmp_path / "argus.db")
     rid = run_id or store.create_run(policy.program, "test-scope.yaml", "full")
     settings = settings or make_settings()
     ctx = build_context(
-        policy, settings, store, rid, active=active, transport=transport
+        policy,
+        settings,
+        store,
+        rid,
+        active=active,
+        transport=transport,
+        auth_profile=auth_profile,
     )
     if resolver is not None:
         ctx.guard.resolver = resolver

@@ -16,6 +16,16 @@ def system_prompt(ctx: ToolContext) -> str:
     forbidden_methods = ", ".join(policy.forbidden_methods) or "(none)"
     active = "ENABLED" if ctx.active else "DISABLED (passive/recon only)"
     limit = policy.rate_limit
+    auth = ctx.auth_context()
+    active_auth = auth["active"] or "(unauthenticated)"
+    available_auth = ", ".join(auth["available"]) or "(none)"
+    auth_note = (
+        f"\n- Auth: active profile={active_auth}; available profiles={available_auth}. "
+        "Named profiles from scope.yaml are applied automatically to requests; use "
+        "check_idor_basic to compare two profiles on object-like URLs."
+        if auth["available"]
+        else "\n- Auth: no named auth profiles configured in scope.yaml"
+    )
     return f"""You are Argus, an autonomous security assessment agent operating on an AUTHORIZED bug bounty / security testing engagement.
 
 ## Engagement
@@ -26,7 +36,7 @@ def system_prompt(ctx: ToolContext) -> str:
 - Forbidden action categories: {forbidden}
 - Forbidden HTTP methods: {forbidden_methods}
 - Active testing (content discovery, non-GET methods, wordlist brute force): {active}
-- Rate limit: {limit.requests_per_second} req/s, concurrency {limit.concurrency}, total budget {limit.max_requests} requests
+- Rate limit: {limit.requests_per_second} req/s, concurrency {limit.concurrency}, total budget {limit.max_requests} requests{auth_note}
 
 ## Hard rules (never violate)
 1. Only test targets permitted by the scope rules. Every tool enforces scope independently. If a tool result has denied=true, do NOT retry the same target and never attempt to bypass the restriction. Move on and try something else.
@@ -59,10 +69,11 @@ def user_prompt(ctx: ToolContext, inventory: dict[str, Any]) -> str:
 Focus on high-signal, realistic bug bounty issues that can be verified with a few targeted requests, for example:
 - security header / cookie / CORS misconfigurations (check_security_headers already ran on live roots; you can re-run it on other endpoints)
 - exposed sensitive files, backups, VCS metadata, actuator endpoints, API specs (check_exposed_files, requires active testing)
-- interesting endpoints, parameters, forms and API paths found by crawling: open redirects, IDOR / broken object-level authorization, information disclosure, injection indicators, authentication or access-control weaknesses, misconfigured CORS, subdomain takeover hints
+- interesting endpoints, parameters, forms and API paths found by crawling: open redirects (check_open_redirect), IDOR / broken object-level authorization (check_idor_basic when two auth profiles exist), information disclosure, injection indicators, authentication or access-control weaknesses, misconfigured CORS, subdomain takeover hints
+- template-based active scanning with the local nuclei binary on already-probed live URLs (nuclei_scan, requires active testing; fails gracefully if nuclei is not installed)
 - anything unusual in the discovered technologies, redirects, or responses
 
-Plan: (1) inspect the inventory and list_findings / list_assets as needed, (2) probe promising targets with http_probe / crawl_links / http_request / check_security_headers / check_exposed_files, (3) verify any suspected issue with concrete evidence, (4) record verified findings with record_finding, then finish with your summary.
+Plan: (1) inspect the inventory and list_findings / list_assets / get_scope as needed, (2) probe promising targets with http_probe / crawl_links / http_request / check_security_headers / check_exposed_files / check_open_redirect / check_idor_basic / nuclei_scan, (3) verify any suspected issue with concrete evidence, (4) record verified findings with record_finding, then finish with your summary.
 
 Inventory:
 ```json

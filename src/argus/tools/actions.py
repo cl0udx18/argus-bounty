@@ -120,8 +120,16 @@ def record_finding(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_assets(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    auth = ctx.auth_context()
     if ctx.store is None or not ctx.run_id:
-        return {"assets": [], "counts": {}}
+        return {
+            "assets": [],
+            "counts": {},
+            "auth_profile": auth["active"],
+            "active_auth": auth["active"],
+            "auth_profiles": auth["available"],
+            "auth": auth,
+        }
     kind = args.get("kind")
     assets = ctx.store.list_assets(ctx.run_id, kind)
     counts = ctx.store.count_assets(ctx.run_id)
@@ -141,6 +149,10 @@ def list_assets(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         "returned": len(items),
         "total": len(assets),
         "assets": items,
+        "auth_profile": auth["active"],
+        "active_auth": auth["active"],
+        "auth_profiles": auth["available"],
+        "auth": auth,
     }
 
 
@@ -167,6 +179,7 @@ def list_findings(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 
 def get_scope(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     snapshot = ctx.guard.limiter.snapshot()
+    auth = ctx.auth_context()
     return {
         "program": ctx.policy.program,
         "platform": ctx.policy.platform,
@@ -186,4 +199,8 @@ def get_scope(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             "requests_remaining": snapshot.remaining,
             "requests_max": snapshot.max_requests,
         },
+        "auth_profile": auth["active"],
+        "active_auth": auth["active"],
+        "auth_profiles": auth["available"],
+        "auth": auth,
     }
