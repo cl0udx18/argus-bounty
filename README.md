@@ -1,5 +1,8 @@
 # Argus — agentic bug bounty framework
 
+[![Tests](https://github.com/cl0udx18/argus-bounty/actions/workflows/tests.yml/badge.svg)](https://github.com/cl0udx18/argus-bounty/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Argus is a command-line framework for **authorized** security testing and bug bounty work: it performs scoped reconnaissance, feeds the discovered inventory to an LLM tool-calling agent (or a deterministic checker), and records evidence-backed findings in a local SQLite database.
 
 Every network-touching action — DNS lookups, probes, crawls, content discovery, raw HTTP requests — is forced through a single safety guard that checks your scope file, active-testing gate, forbidden categories/methods, private-IP protection, rate limits, request budget and kill switch before a packet leaves your machine.
@@ -569,6 +572,10 @@ Natural next steps (not implemented):
 
 ---
 
+## Contributing and security
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines. To report a vulnerability in Argus itself (for example a scope-check or private-IP guard bypass), follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
 ## License
 
-No license file is included in this repository yet. Add one before distributing or accepting external contributions.
+Argus is released under the [MIT License](LICENSE).
