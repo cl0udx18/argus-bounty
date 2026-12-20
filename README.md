@@ -548,8 +548,12 @@ The system/user prompts live in `src/argus/prompts.py`. The system prompt embeds
 
 ## Development and tests
 
+> **Contributing with an AI agent?** Read [`AGENTS.md`](AGENTS.md) first — it
+> documents the architecture, invariants, core interfaces, current status and
+> the active roadmap so another agent can pick up work safely.
+
 ```bash
-.venv/bin/python -m pytest          # 80 tests, fully offline
+.venv/bin/python -m pytest          # 134 tests, fully offline
 .venv/bin/argus tools               # inspect the tool registry
 ```
 
