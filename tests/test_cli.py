@@ -7,8 +7,11 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 from argus.storage import Store
 
@@ -40,7 +43,9 @@ SCRUB_ENV = (
 )
 
 
-def run_cli(args: list[str], cwd: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def run_cli(
+    args: list[str], cwd: Path, extra_env: dict[str, str] | None = None, *, input_text: str | None = None,
+) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     for key in SCRUB_ENV:
         env.pop(key, None)
@@ -53,7 +58,8 @@ def run_cli(args: list[str], cwd: Path, extra_env: dict[str, str] | None = None)
         capture_output=True,
         text=True,
         timeout=120,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if input_text is None else None,
+        input=input_text,
     )
 
 
@@ -91,6 +97,193 @@ recon:
 """,
         encoding="utf-8",
     )
+
+
+@pytest.mark.parametrize("output_format", ["json", "sarif"])
+def test_findings_export_single_run(tmp_path, output_format):
+    db_path = tmp_path / "configured state" / "argus.db"
+    (tmp_path / "argus.yaml").write_text("data_dir: configured state\nllm:\n  provider: google\n")
+    target = "https://example.test/café?q=a%20b"
+    severities = ["info", "low", "medium", "high", "critical"]
+    with closing(Store(db_path)) as store:
+        run_id = store.create_run("Example")
+        for severity in severities:
+            store.add_finding(
+                run_id, f"{severity} finding", "misconfig", severity, "high", target,
+                "Observed response\nwith a missing header", reproduction="Stored reproduction",
+            )
+        other_run = store.create_run("Other")
+        store.add_finding(other_run, "Other finding", "exposure", "info", "low", target, "Other evidence")
+        expected = store.list_findings(run_id)
+    database_before = db_path.read_bytes()
+
+    out = tmp_path / f"findings report.{output_format}"
+    result = run_cli(["findings", "export", "--run-id", run_id, "--format", output_format, "--out", out.name], tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert db_path.read_bytes() == database_before
+    document = json.loads(out.read_text())
+    if output_format == "json":
+        assert document == expected
+    else:
+        assert document["$schema"].endswith("/sarif-schema-2.1.0.json")
+        assert document["version"] == "2.1.0"
+        run, = document["runs"]
+        assert run["tool"]["driver"]["name"] == "Argus"
+        assert run["tool"]["driver"]["rules"] == [{"id": "misconfig"}]
+        results = run["results"]
+        assert [item["level"] for item in results] == ["note", "note", "warning", "error", "error"]
+        for item, severity in zip(results, severities, strict=True):
+            assert item["ruleId"] == "misconfig"
+            assert item["message"]["text"] == f"{severity} finding\n\nObserved response with a missing header"
+            location, = item["locations"]
+            assert location["physicalLocation"]["artifactLocation"]["uri"] == "https://example.test/caf%C3%A9?q=a%20b"
+
+
+@pytest.mark.parametrize("output_format", ["json", "sarif"])
+def test_findings_export_all_runs_shares_ids_and_keeps_occurrences(tmp_path, output_format):
+    state_dir = tmp_path / "custom-state"
+    target = "https://example.test/"
+    with closing(Store(state_dir / "argus.db")) as store:
+        first = store.create_run("First")
+        first_id, _ = store.add_finding(first, "Shared", "exposure", "low", "high", target, "Original evidence")
+        for _ in range(20):
+            store.create_run("Empty run")
+        last = store.create_run("Last")
+        long_evidence = "Later evidence " + "detail " * 100 + "Full JSON only"
+        later_id, _ = store.add_finding(last, "Shared", "exposure", "high", "high", target, long_evidence)
+        store.add_finding(last, "Shared", "misconfig", "low", "high", target, "Different category")
+        store.add_finding(last, "Shared", "exposure", "low", "high", target + "other", "Different target")
+        store.add_finding(last, "Unique", "exposure", "low", "high", target, "Different title")
+        expected = store.list_findings(first) + store.list_findings(last)
+        expected[1]["id"] = first_id
+        result = run_cli(
+            ["findings", "export", "--all-runs", "--format", output_format, "--out", "findings", "--data-dir", str(state_dir)],
+            tmp_path,
+            {"ARGUS_DATA_DIR": "unused-state"},
+        )
+        assert store.list_findings(last)[0]["id"] == later_id
+
+    assert result.returncode == 0, result.stderr
+    document = json.loads((tmp_path / "findings").read_text())
+    if output_format == "json":
+        assert document == expected
+    else:
+        results = document["runs"][0]["results"]
+        assert len(results) == 5
+        assert "Original evidence" in results[0]["message"]["text"]
+        assert results[0]["properties"] == {"findingId": first_id, "runId": first}
+        assert results[1]["properties"] == {"findingId": first_id, "runId": last}
+        assert results[1]["level"] == "error"
+        message = results[1]["message"]["text"]
+        assert message.startswith("Shared\n\nLater evidence")
+        assert message.endswith("...") and "Full JSON only" not in message
+        assert len({item["properties"]["findingId"] for item in results}) == 4
+
+
+@pytest.mark.parametrize("output_format", ["json", "sarif"])
+def test_findings_export_empty(tmp_path, output_format):
+    with closing(Store(tmp_path / "env-state" / "argus.db")) as store:
+        run_id = store.create_run("Empty run")
+    selection = ["--all-runs"] if output_format == "json" else ["--run-id", run_id]
+    result = run_cli(
+        ["findings", "export", *selection, "--format", output_format, "--out", "findings"],
+        tmp_path,
+        {"ARGUS_DATA_DIR": "env-state"},
+    )
+    assert result.returncode == 0, result.stderr
+    document = json.loads((tmp_path / "findings").read_text())
+    if output_format == "json":
+        assert document == []
+    else:
+        assert document["runs"][0]["results"] == []
+
+
+@pytest.mark.parametrize(
+    ("selection", "output_format", "message"),
+    [
+        ([], "json", "choose exactly one"),
+        (["--all-runs", "--run-id", "some-run"], "json", "choose exactly one"),
+        (["--all-runs"], "csv", "Invalid value"),
+    ],
+)
+def test_findings_export_invalid_options(tmp_path, selection, output_format, message):
+    result = run_cli(["findings", "export", *selection, "--format", output_format, "--out", "findings"], tmp_path)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert not (tmp_path / "findings").exists()
+
+
+def test_findings_export_missing_run_preserves_output(tmp_path):
+    Store(tmp_path / ".argus" / "argus.db").close()
+    out = tmp_path / "findings.json"
+    out.write_text("Existing export")
+    result = run_cli(["findings", "export", "--run-id", "missing", "--format", "json", "--out", out.name], tmp_path)
+    assert result.returncode == 1
+    assert "run not found" in result.stderr
+    assert out.read_text() == "Existing export"
+
+
+def test_findings_export_missing_database(tmp_path):
+    result = run_cli(["findings", "export", "--all-runs", "--format", "json", "--out", "findings"], tmp_path)
+    assert result.returncode == 1
+    assert "no runs database found" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("out", [".argus", ".argus/argus.db", ".argus/argus.db-wal"])
+def test_findings_export_invalid_output_path(tmp_path, out):
+    db_path = tmp_path / ".argus" / "argus.db"
+    Store(db_path).close()
+    database_before = db_path.read_bytes()
+    result = run_cli(["findings", "export", "--all-runs", "--format", "json", "--out", out], tmp_path)
+    assert result.returncode == 1
+    assert "could not write export" in result.stderr
+    assert db_path.read_bytes() == database_before
+    assert sorted(path.name for path in tmp_path.iterdir()) == [".argus"]
+
+
+@pytest.mark.parametrize("response", ["replace\n", "rename\nrenamed.json\n", "stop\n", None])
+def test_findings_export_asks_about_existing_file(tmp_path, response):
+    Store(tmp_path / ".argus" / "argus.db").close()
+    out = tmp_path / "findings.json"
+    renamed = tmp_path / "renamed.json"
+    out.write_text("Existing export")
+    result = run_cli(
+        ["findings", "export", "--all-runs", "--format", "json", "--out", out.name],
+        tmp_path, input_text=response,
+    )
+    assert "Replace it or choose a new filename?" in result.stderr
+    if response == "replace\n":
+        assert result.returncode == 0, result.stderr
+        assert json.loads(out.read_text()) == []
+    else:
+        assert out.read_text() == "Existing export"
+    if response == "rename\nrenamed.json\n":
+        assert result.returncode == 0, result.stderr
+        assert json.loads(renamed.read_text()) == []
+    else:
+        assert not renamed.exists()
+    if response in ("stop\n", None):
+        assert result.returncode == 1
+        assert "Export stopped" in result.stderr
+
+
+@pytest.mark.parametrize("response", ["y\n", "n\n", None])
+def test_findings_export_asks_before_creating_output_directory(tmp_path, response):
+    Store(tmp_path / ".argus" / "argus.db").close()
+    out = tmp_path / "nested" / "output" / "findings.json"
+    result = run_cli(
+        ["findings", "export", "--all-runs", "--format", "json", "--out", str(out.relative_to(tmp_path))],
+        tmp_path, input_text=response,
+    )
+    assert "Create the output directory nested/output?" in result.stderr
+    if response == "y\n":
+        assert result.returncode == 0, result.stderr
+        assert json.loads(out.read_text()) == []
+    else:
+        assert result.returncode == 1
+        assert not (tmp_path / "nested").exists()
 
 
 def test_init_and_scope_check_and_tools(tmp_path):

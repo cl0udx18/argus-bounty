@@ -74,17 +74,22 @@ CREATE TABLE IF NOT EXISTS requests (
 class Store:
     """Small thread-safe wrapper around a SQLite database."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        if read_only:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.executescript(SCHEMA)
-            self._conn.commit()
+        if not read_only:
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA busy_timeout=5000")
+                self._conn.executescript(SCHEMA)
+                self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -235,6 +240,20 @@ class Store:
                 "SELECT * FROM findings WHERE run_id = ? ORDER BY id", (run_id,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_findings_across_runs(self) -> list[dict[str, Any]]:
+        """Return every occurrence with the first recorded ID for its finding."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT findings.*, MIN(id) OVER (PARTITION BY target, category, title) AS shared_id "
+                "FROM findings WHERE run_id IN (SELECT id FROM runs) ORDER BY id"
+            ).fetchall()
+        findings = []
+        for row in rows:
+            finding = dict(row)
+            finding["id"] = finding.pop("shared_id")
+            findings.append(finding)
+        return findings
 
     # -- events ----------------------------------------------------------------
     def add_event(

@@ -20,7 +20,7 @@ Argus is an agentic bug-bounty / authorized-security-testing framework.
   findings stored in SQLite.
 - Runtime dependencies: `httpx`, `dnspython`, `pyyaml`, `typer`, `rich`,
   `click`. Dev: `pytest`.
-- Tests: `.venv/bin/python -m pytest` → **134 passed** at the time of writing
+- Tests: `.venv/bin/python -m pytest` → **155 passed** at the time of writing
   (fully offline; no live network, no API keys, no scanner binaries required).
 
 ### Current git state (update this when it changes)
@@ -28,7 +28,7 @@ Argus is an agentic bug-bounty / authorized-security-testing framework.
 - Branch: `dalfox-subjack-jwt-ssrf-export`
 - Base work (auth profiles, `nuclei_scan`, IDOR/open-redirect, multi-model
   router) is committed as `e7dd49d` on top of `825dfa3`.
-- The five items in §8 are **not implemented yet**; they are the active
+- Findings export (§8.5) is implemented. Sections 8.1–8.4 are the active
   roadmap for this branch.
 
 ---
@@ -56,7 +56,7 @@ Argus is an agentic bug-bounty / authorized-security-testing framework.
 7. **Do not implement report generation or triage.** Out of scope by design.
 8. **Do not add headless-browser / Playwright SPA crawling.** Separate
    decision, out of scope for this round.
-9. **Existing 134 tests must keep passing** after every change. Add tests for
+9. **Existing tests must keep passing** after every change. Add tests for
    every new capability.
 10. **Do not commit or push unless the user asks.**
 
@@ -109,7 +109,7 @@ Host-level tools (DNS, TLS, subdomain discovery) call
 | File | Responsibility |
 |---|---|
 | `src/argus/__init__.py` | Version. |
-| `src/argus/cli.py` | Typer app: `init`, `scope check`, `tools`, `run`, `runs list/show`. |
+| `src/argus/cli.py` | Typer app with `init`, `scope check`, `tools`, `run`, `runs list/show`, and `findings export`. |
 | `src/argus/config.py` | `argus.yaml` + env loading, `Settings`/`LLMSettings`, provider defaults, paid-provider flag, validation, redacted snapshots. |
 | `src/argus/scope.py` | Scope parsing/matching (hosts, wildcards, ports, schemes, paths, IP/CIDR), auth-profile parsing, `load_scope[_dict]`. |
 | `src/argus/models.py` | `ScopeEntry`, `ScopeDecision`, `RateLimitConfig`, `AuthProfile`, `ScopePolicy`, `utcnow`. |
@@ -238,6 +238,7 @@ store.count_assets(run_id) -> dict[str, int]
 store.add_finding(run_id, title, category, severity, confidence, target,
                   evidence, reproduction="", source_tool="agent") -> (id, created)
 store.list_findings(run_id) -> list[dict]
+store.list_findings_across_runs() -> list[dict]  # all occurrences with shared export IDs
 
 store.add_event(run_id, kind, tool="", target="", decision="", detail="")
 store.list_events(run_id, kind=None) -> list[dict]
@@ -354,17 +355,17 @@ Severities: `info, low, medium, high, critical`. Confidences: `low, medium, high
   routing; paid-provider guardrail.
 - Agent loop with budgets, kill switch, structured tool errors; deterministic
   recon/hunt fallbacks.
-- CLI: `init`, `scope check`, `tools`, `run`, `runs list/show`.
+- CLI: `init`, `scope check`, `tools`, `run`, `runs list/show`, `findings export`.
 - Templates (`scope.yaml`, lab scope, `argus.yaml`, `.env.example`) and README.
-- 134 offline tests.
+- 155 offline tests.
 
 ---
 
 ## 8. What has to be done (active roadmap)
 
-These are the next five capabilities. Implement them on
-`dalfox-subjack-jwt-ssrf-export`, following the invariants in §2. Each item
-lists the intended interface and the acceptance criteria.
+Sections 8.1–8.4 describe pending capabilities on
+`dalfox-subjack-jwt-ssrf-export`. Section 8.5 describes the implemented
+export command.
 
 ### 8.1 `dalfox_scan` — structured XSS scanner
 
@@ -456,22 +457,30 @@ lists the intended interface and the acceptance criteria.
 
 ### 8.5 `argus findings export` — SARIF/JSON export
 
+- Status: implemented with offline CLI coverage.
 - Location: `src/argus/cli.py` (new `findings_app` Typer sub-app).
 - Interface:
   - `argus findings export --run-id ID --format sarif|json --out PATH`
-  - `--all-runs` to export across every run in the current `data_dir`,
-    deduplicating by `(target, category, title)` like `record_finding`.
+  - `--all-runs` exports every occurrence in the current `data_dir`. Occurrences
+    with the same `(target, category, title)` share the first stored finding's
+    ID in the export and retain their individual run IDs.
+  - Exactly one of `--run-id` or `--all-runs` is required. Data directory
+    precedence is `--data-dir`, `ARGUS_DATA_DIR`, `argus.yaml`, then `.argus`.
 - Behavior:
-  - Read-only over stored findings; no guard/scope interaction needed.
+  - Opens SQLite read-only via `Store(..., read_only=True)`.
+  - Prompts to replace an existing file, choose a new path, or stop. Prompts
+    before creating a missing parent directory. Closed input stops the export.
+  - Publishes the output after serialization succeeds.
   - SARIF must be valid SARIF 2.1.0:
     - `ruleId` from category,
-    - `level` from severity → `note`/`warning`/`error`,
+    - `level` is `note` for info/low, `warning` for medium, and `error` for high/critical,
     - message from title + evidence summary,
-    - `physicalLocation` from target.
-  - JSON export: the stored finding dicts (deduplicated when `--all-runs`).
+    - `physicalLocation` from target,
+    - `properties.findingId` and `properties.runId` identify the occurrence.
+  - JSON exports the full stored evidence for each occurrence.
 - Tests: export a single run to SARIF and JSON, schema-required fields,
-  severity→level mapping, `--all-runs` dedupe, missing run error, output path
-  handling. Use a temp SQLite store and invoke the CLI in-process or via
+  severity→level mapping, `--all-runs` shared IDs, missing run errors, and output
+  path prompts. Use a temp SQLite store and invoke the CLI in-process or via
   subprocess (see `tests/test_cli.py` patterns).
 
 ### Explicitly out of scope
@@ -581,6 +590,7 @@ No live network or API calls. If a test would need one, mock it instead.
 .venv/bin/argus scope check https://app.example.com/ --scope scope.yaml
 .venv/bin/argus runs list
 .venv/bin/argus runs show <run_id> --json
+.venv/bin/argus findings export --all-runs --format sarif --out findings.sarif
 .venv/bin/argus init --lab
 ```
 
@@ -590,11 +600,11 @@ No live network or API calls. If a test would need one, mock it instead.
 
 1. Read this file and `README.md`.
 2. Run `git log --oneline -5`, `git status --short`, and
-   `.venv/bin/python -m pytest`. Confirm the baseline (134 passed) before
+   `.venv/bin/python -m pytest`. Confirm the baseline (155 passed) before
    changing anything.
 3. Confirm the previous round's features are present (auth profiles,
    `nuclei_scan`, `check_open_redirect`, `check_idor_basic`, `route()`). If
    they are missing, stop and ask — do not reimplement from scratch.
-4. Pick an item from §8, implement it with tests, and run the full suite.
+4. For implementation work, confirm the requested item, add tests, and run the full suite.
 5. Update this file (status, test count, interfaces) as part of the change.
 6. Do not commit/push unless asked.
