@@ -352,6 +352,7 @@ argus tools [--json]
 argus run [OPTIONS]
 argus runs list [--limit/-n 20] [--data-dir DIR] [--json]
 argus runs show RUN_ID [--data-dir DIR] [--json]
+argus findings export (--run-id ID | --all-runs) --format sarif|json --out PATH [--data-dir DIR]
 argus --version
 ```
 
@@ -383,6 +384,17 @@ The `--json` summary includes: `run_id`, `program`, `scope_file`, `mode`, `activ
 ### `argus runs list` / `argus runs show`
 
 `list` prints recent runs with status, mode, program, start time, finding count and request count. `show <run-id>` prints the agent summary (if any), findings with evidence, assets, notable audit events (denied / error / invalid arguments) and total event count. Both support `--json` for full data.
+
+### `argus findings export`
+
+```bash
+argus findings export --run-id RUN_ID --format sarif --out findings.sarif
+argus findings export --all-runs --format json --out findings.json
+```
+
+Choose exactly one of `--run-id` and `--all-runs`. The all-runs export includes every occurrence. Occurrences with the same `(target, category, title)` all use the first recorded finding's ID and retain their individual run IDs. JSON preserves the full stored evidence. SARIF 2.1.0 uses the category as the rule ID, the target as the physical location, and the title and a short evidence excerpt as the result message. SARIF includes the finding and run IDs in the result properties. Severity maps to `note` for info and low, `warning` for medium, and `error` for high and critical.
+
+The command reads SQLite without changing saved runs or findings. It uses `--data-dir`, `ARGUS_DATA_DIR`, `data_dir` in `argus.yaml`, or `.argus`, in that order. If the output file exists, the command asks whether to replace it, choose another path, or stop. If the parent directory is missing, the command asks before creating it. A declined prompt, closed input, unknown run, missing database, or unwritable destination exits with status `1`.
 
 ---
 
@@ -424,7 +436,7 @@ Findings live in SQLite and are shown in `argus run` output and `argus runs show
 - The agent records verified issues via `record_finding` (instructed by the system prompt to cite exact tool output and never fabricate findings).
 - `record_finding` rejects targets not covered by the scope policy, empty evidence, and invalid severity/confidence/category values.
 
-**Not included by design:** triage workflow, status transitions, report generation, severity recalculation, deduplication across runs. Findings from different runs are stored separately; look at `argus runs show --json` or the SQLite DB directly when you are ready to triage.
+Findings from different runs are stored separately. `argus findings export --all-runs` links matching occurrences through a shared export ID. Triage workflows, status transitions, report generation, and severity recalculation are outside the project's scope.
 
 ---
 
@@ -505,7 +517,7 @@ The system/user prompts live in `src/argus/prompts.py`. The system prompt embeds
 ## Development and tests
 
 ```bash
-.venv/bin/python -m pytest          # 80 tests, fully offline
+.venv/bin/python -m pytest          # fully offline
 .venv/bin/argus tools               # inspect the tool registry
 ```
 
@@ -519,7 +531,7 @@ The test suite is offline and deterministic: it uses local loopback HTTP servers
 | `tests/test_storage.py` | SQLite roundtrips/dedupe, config loading, env/CLI precedence, provider inference, strict error handling |
 | `tests/test_tools.py` | Tool registry, `http_probe`, crawler extraction/scope limits, header/cookie/CORS audit, exposed-file signatures + SPA fallback + active gate, `http_request`, `record_finding` validation/dedupe, DNS, subdomain enum filtering, TLS scope denial |
 | `tests/test_agent.py` | Agent loop, tool results, denied out-of-scope calls, step/tool-call budgets, kill switch (before and mid-run), invalid arguments, LLM error handling, OpenAI/Anthropic payload translation, retries |
-| `tests/test_cli.py` | Subprocess CLI tests: `init --lab`, `scope check`, `tools`, `--version`, end-to-end recon/hunt/full runs with deterministic mode, fake OpenAI-compatible server for agent mode, LLM error fallback, confirmation/validation/kill switch errors, `runs list/show` |
+| `tests/test_cli.py` | Subprocess CLI tests: `init --lab`, `scope check`, `tools`, `--version`, end-to-end recon/hunt/full runs with deterministic mode, fake OpenAI-compatible server for agent mode, LLM error fallback, confirmation/validation/kill switch errors, `runs list/show`, and `findings export` |
 
 ---
 
@@ -527,7 +539,7 @@ The test suite is offline and deterministic: it uses local loopback HTTP servers
 
 ```
 src/argus/
-├── cli.py        # Typer CLI: init, scope check, tools, run, runs list/show
+├── cli.py        # Typer CLI: init, scope check, tools, run, runs list/show, findings export
 ├── config.py     # argus.yaml + env loading, validation, provider inference
 ├── scope.py      # scope parsing/matching engine (core of the safety model)
 ├── safety.py     # GuardContext, rate limiter, kill switch, policy errors
@@ -567,7 +579,6 @@ Natural next steps (not implemented):
 - More deterministic probes (open-redirect parameter checks, HTTP method/OPTIONS audit, cookie/CORS variations, TLS/certificate hygiene checks).
 - Authenticated session support (header profiles / cookie jars per scope).
 - Optional headless browser for SPA crawling.
-- Cross-run finding correlation and export (SARIF/JSON) — while keeping full triage/reporting out of scope or as a separate companion tool.
 - A web UI or dashboard on top of the SQLite store.
 
 ---
