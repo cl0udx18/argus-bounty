@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 import sys
+from contextlib import closing
+from enum import Enum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, List, Optional
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import click
 import typer
@@ -20,6 +26,7 @@ from .agent import run_agent
 from .config import ConfigError, load_settings
 from .llm import LLMError, create_client
 from .pipeline import run_deterministic_hunt, run_quick_probe, run_recon
+from .redaction import redact_text
 from .safety import GuardContext, KillSwitch
 from .scope import ScopeError, load_scope
 from .storage import Store
@@ -33,8 +40,10 @@ app = typer.Typer(
 )
 scope_app = typer.Typer(help="Scope utilities.", no_args_is_help=True)
 runs_app = typer.Typer(help="Inspect previous runs.", no_args_is_help=True)
+findings_app = typer.Typer(help="Export findings from previous runs.", no_args_is_help=True)
 app.add_typer(scope_app, name="scope")
 app.add_typer(runs_app, name="runs")
+app.add_typer(findings_app, name="findings")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -691,6 +700,152 @@ def runs_show(
             )
         console.print(table)
     console.print(f"[dim]Total audit events: {len(events)}[/dim]")
+
+
+# ---------------------------------------------------------------------------
+# findings
+# ---------------------------------------------------------------------------
+class FindingsFormat(str, Enum):
+    json = "json"
+    sarif = "sarif"
+
+
+SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+SARIF_LEVELS = {
+    "info": "note",
+    "low": "note",
+    "medium": "warning",
+    "high": "error",
+    "critical": "error",
+}
+
+
+def _sarif_target_uri(target: str) -> str:
+    target = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", redact_text(target))
+    if "://" not in target:
+        return quote(target, safe="/%")
+    scheme, authority, path, query, fragment = urlsplit(target)
+    path_chars = "/:@%&=+!$'()*,;"
+    return urlunsplit((
+        scheme,
+        quote(authority, safe=":@[]%"),
+        quote(path, safe=path_chars),
+        quote(query, safe=path_chars + "?"),
+        quote(fragment, safe=path_chars + "?"),
+    ))
+
+
+def _findings_sarif(findings: list[dict[str, Any]]) -> dict[str, Any]:
+    results = []
+    for finding in findings:
+        evidence = " ".join(redact_text(finding["evidence"]).split())
+        if len(evidence) > 500:
+            evidence = evidence[:497].rstrip() + "..."
+        title = redact_text(finding["title"])
+        results.append({
+            "ruleId": finding["category"],
+            "level": SARIF_LEVELS.get(finding["severity"], "note"),
+            "message": {"text": f"{title}\n\n{evidence}" if evidence else title},
+            "properties": {"findingId": finding["id"], "runId": finding["run_id"]},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": _sarif_target_uri(finding["target"])},
+                },
+            }],
+        })
+    categories = sorted({finding["category"] for finding in findings})
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "Argus",
+                "version": __version__,
+                "rules": [{"id": category} for category in categories],
+            }},
+            "results": results,
+        }],
+    }
+
+
+def _choose_export_destination(out: Path, db_path: Path) -> tuple[Path, bool]:
+    database_paths = {db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")}
+    while True:
+        if out.resolve() in database_paths:
+            raise OSError("output path would overwrite the runs database or one of its sidecar files")
+        if out.exists() or out.is_symlink():
+            if not out.is_file() and not out.is_symlink():
+                raise OSError("output path is not a regular file")
+            choice = click.prompt(
+                f"{out} already exists. Replace it or choose a new filename?",
+                type=click.Choice(["replace", "rename", "stop"]), default="stop", err=True,
+            )
+            if choice == "replace":
+                return out, True
+            if choice == "stop":
+                raise click.Abort()
+            out = click.prompt("New output path", type=click.Path(path_type=Path), err=True)
+            continue
+        if not out.parent.exists():
+            if not click.confirm(f"Create the output directory {out.parent}?", default=False, err=True):
+                raise click.Abort()
+            out.parent.mkdir(parents=True, exist_ok=True)
+        return out, False
+
+
+@findings_app.command("export")
+def findings_export(
+    output_format: FindingsFormat = typer.Option(..., "--format", help="Export format."),
+    out: Path = typer.Option(..., "--out", help="Path to the output file."),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help="Export a single run."),
+    all_runs: bool = typer.Option(False, "--all-runs", help="Export every occurrence, sharing IDs across runs."),
+    data_dir: Optional[str] = typer.Option(None, "--data-dir", help="Directory for run state."),
+) -> None:
+    """Export stored findings to a JSON or SARIF file."""
+    if (run_id is not None) == all_runs:
+        raise typer.BadParameter("choose exactly one of --run-id or --all-runs")
+
+    try:
+        state_dir = data_dir or os.environ.get("ARGUS_DATA_DIR") or load_settings(no_llm=True).data_dir
+        db_path = (Path(state_dir) / "argus.db").resolve()
+        if not db_path.is_file():
+            err_console.print(f"[red]no runs database found at {_esc(db_path)}[/red]")
+            raise typer.Exit(1)
+        with closing(Store(db_path, read_only=True)) as store:
+            if run_id is None:
+                findings = store.list_findings_across_runs()
+            else:
+                if store.get_run(run_id) is None:
+                    err_console.print(f"[red]run not found:[/red] {_esc(run_id)}")
+                    raise typer.Exit(1)
+                findings = store.list_findings(run_id)
+    except (ConfigError, OSError, sqlite3.Error) as exc:
+        err_console.print(f"[red]could not read findings:[/red] {_esc(exc)}")
+        raise typer.Exit(1) from exc
+
+    payload = _findings_sarif(findings) if output_format == FindingsFormat.sarif else findings
+    temp_path = None
+    try:
+        out, replace = _choose_export_destination(out, db_path)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False) as output:
+            temp_path = Path(output.name)
+            json.dump(payload, output, indent=2)
+            output.write("\n")
+        if replace:
+            temp_path.replace(out)
+        else:
+            out.hardlink_to(temp_path)
+    except click.Abort as exc:
+        err_console.print("Export stopped.")
+        raise typer.Exit(1) from exc
+    except OSError as exc:
+        err_console.print(f"[red]could not write export to {_esc(out)}:[/red] {_esc(exc)}")
+        raise typer.Exit(1) from exc
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+    console.print(f"Exported {len(findings)} findings to {_esc(out)}")
 
 
 def main() -> None:
